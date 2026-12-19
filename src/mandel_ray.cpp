@@ -44,6 +44,7 @@ struct Options {
     Angle angle;
     bool have_angle = false;
     bool help = false;
+    bool refine = true;
 };
 
 struct NewtonResult {
@@ -247,29 +248,39 @@ Complex evaluate_qk(const Complex& c, uint64_t k) {
     return value;
 }
 
+struct QValue {
+    Complex value;
+    Complex derivative;
+};
+
+QValue evaluate_qk_with_derivative(const Complex& c, uint64_t k) {
+    Complex value = c;              // C_0 = c
+    Complex derivative{1.0, 0.0};   // D_0 = 1
+
+    // Apply the recurrence k times:
+    //   D_{i+1} = 2 D_i C_i + 1
+    //   C_{i+1} = C_i^2 + c
+    // so C_k = q_c^k(c) and D_k = (q_c^k)'(c).
+    for (uint64_t i = 0; i < k; ++i) {
+        derivative = 2.0 * derivative * value + Complex{1.0, 0.0};
+        value = value * value + c;
+        if (!is_finite(value) || !is_finite(derivative)) {
+            throw std::runtime_error("non-finite value in Newton iteration");
+        }
+    }
+    return QValue{value, derivative};
+}
+
 NewtonResult newton(Complex c, const Complex& t, uint64_t k,
                     uint64_t max_iterations, double tolerance) {
     for (uint64_t iteration = 1; iteration <= max_iterations; ++iteration) {
-        Complex value = c;              // C_0 = c
-        Complex derivative{1.0, 0.0};   // D_0 = 1
+        const QValue q = evaluate_qk_with_derivative(c, k);
 
-        // Apply the recurrence k times:
-        //   D_{i+1} = 2 D_i C_i + 1
-        //   C_{i+1} = C_i^2 + c
-        // so C_k = q_c^k(c) and D_k = (q_c^k)'(c).
-        for (uint64_t i = 0; i < k; ++i) {
-            derivative = 2.0 * derivative * value + Complex{1.0, 0.0};
-            value = value * value + c;
-            if (!is_finite(value) || !is_finite(derivative)) {
-                throw std::runtime_error("non-finite value in Newton iteration");
-            }
-        }
-
-        if (std::abs(derivative) == 0.0) {
+        if (std::abs(q.derivative) == 0.0) {
             throw std::runtime_error("zero derivative in Newton iteration");
         }
 
-        const Complex delta = (value - t) / derivative;
+        const Complex delta = (q.value - t) / q.derivative;
         if (!is_finite(delta)) {
             throw std::runtime_error("non-finite Newton step");
         }
@@ -293,12 +304,72 @@ NewtonResult newton(Complex c, const Complex& t, uint64_t k,
                              std::to_string(max_iterations) + " iterations");
 }
 
+// Exercise 1 of the note: refine the solution of q_c^k(c) = t by solving
+//
+//   F(c) = C + c / (2 C) - t = 0,   C = q_c^k(c),
+//
+// with the Newton map
+//
+//   N(c) = c - (2 C^3 - 2 t C^2 + c C) / (2 C^2 D + C - c D),
+//
+// where D = (q_c^k)'(c).  This uses the degree-3 approximation of the
+// Böttcher coordinate to obtain a more accurate point on the external ray.
+NewtonResult refine_exercise1(Complex c, const Complex& t, uint64_t k,
+                              uint64_t max_iterations, double tolerance) {
+    for (uint64_t iteration = 1; iteration <= max_iterations; ++iteration) {
+        const QValue q = evaluate_qk_with_derivative(c, k);
+        const Complex c_squared = q.value * q.value;
+        const Complex numerator =
+            2.0 * q.value * c_squared - 2.0 * t * c_squared + c * q.value;
+        const Complex denominator =
+            2.0 * c_squared * q.derivative + q.value - c * q.derivative;
+
+        if (!is_finite(numerator) || !is_finite(denominator)) {
+            throw std::runtime_error("non-finite value in refinement iteration");
+        }
+        if (std::abs(denominator) == 0.0) {
+            throw std::runtime_error("zero derivative in refinement iteration");
+        }
+
+        const Complex delta = numerator / denominator;
+        if (!is_finite(delta)) {
+            throw std::runtime_error("non-finite refinement step");
+        }
+        const double step = std::abs(delta);
+        const Complex next = c - delta;
+        if (!is_finite(next)) {
+            throw std::runtime_error("non-finite parameter in refinement iteration");
+        }
+        c = next;
+
+        if (step <= tolerance * std::max(1.0, std::abs(c))) {
+            const Complex final_value = evaluate_qk(c, k);
+            if (!is_finite(final_value)) {
+                throw std::runtime_error("non-finite value after refinement");
+            }
+            if (std::abs(final_value) == 0.0) {
+                throw std::runtime_error("zero value in refinement residual");
+            }
+            const Complex residual_value =
+                final_value + c / (2.0 * final_value) - t;
+            if (!is_finite(residual_value)) {
+                throw std::runtime_error("non-finite refinement residual");
+            }
+            return NewtonResult{c, iteration, std::abs(residual_value)};
+        }
+    }
+
+    throw std::runtime_error("refinement did not converge within " +
+                             std::to_string(max_iterations) + " iterations");
+}
+
 void print_usage(std::ostream& os) {
     os << "Usage: mandel-ray [options] p/q\n"
        << "\n"
        << "Compute points on the external ray of the Mandelbrot set at the\n"
        << "normalized angle p/q (0 <= p/q < 1) using the algorithm in\n"
-       << "doc/mandel-exray.pdf.\n"
+       << "doc/mandel-exray.pdf. The original Newton solve is followed by\n"
+       << "the higher-precision refinement from Exercise 1 (enabled by default).\n"
        << "\n"
        << "Options:\n"
        << "  -R, --radius R          outer radius, R > 1 (default: 100)\n"
@@ -307,6 +378,8 @@ void print_usage(std::ostream& os) {
        << "  -L, --max-iterations N  maximum Newton iterations per point (default: 50)\n"
        << "  -t, --tolerance T       relative Newton step tolerance (default: 1e-15)\n"
        << "  -o, --output-dir DIR    output directory (default: .)\n"
+       << "      --refine            apply the Exercise 1 refinement (default)\n"
+       << "      --no-refine         skip the Exercise 1 refinement\n"
        << "  -h, --help              show this help\n"
        << "\n"
        << "The reduced fraction p/q is used for the angle. The CSV is written to\n"
@@ -369,7 +442,12 @@ Options parse_options(int argc, char** argv) {
             return value;
         };
 
-        if (name == "-R" || name == "--radius") {
+        if (name == "--refine" || name == "--no-refine") {
+            if (has_inline_value) {
+                throw std::runtime_error("option " + name + " does not take a value");
+            }
+            options.refine = (name == "--refine");
+        } else if (name == "-R" || name == "--radius") {
             const auto value = parse_real(require_value(name));
             if (!value) {
                 throw std::runtime_error("invalid radius");
@@ -494,7 +572,7 @@ int main(int argc, char** argv) {
                                          temporary_path.string() + "'");
             }
             out.imbue(std::locale::classic());
-            out << "angle,p,q,m,k,j,r,re,im,newton_iterations,residual\n";
+            out << "angle,p,q,m,k,j,r,re,im,newton_iterations,refine_iterations,refined,residual\n";
             out << std::setprecision(17) << std::defaultfloat;
 
             // Initial value c_0 = R exp(2*pi*i*theta).
@@ -502,6 +580,7 @@ int main(int argc, char** argv) {
             if (!is_finite(c)) {
                 throw std::runtime_error("initial value is not finite; radius is too large");
             }
+            bool refinement_warning_printed = false;
 
             for (uint64_t k = 1; k <= options.depth; ++k) {
                 for (uint64_t j = 1; j <= options.sharpness; ++j) {
@@ -531,23 +610,49 @@ int main(int argc, char** argv) {
                         throw std::runtime_error("target value is not finite");
                     }
 
-                    NewtonResult result;
+                    NewtonResult basic;
                     try {
-                        result = newton(c, target, k, options.max_iterations,
-                                        options.tolerance);
+                        basic = newton(c, target, k, options.max_iterations,
+                                       options.tolerance);
                     } catch (const std::exception& e) {
                         throw std::runtime_error(
                             "Newton failed at m=" + std::to_string(m) +
                             ", k=" + std::to_string(k) +
                             ", j=" + std::to_string(j) + ": " + e.what());
                     }
-                    c = result.c;
+
+                    NewtonResult refined = basic;
+                    bool refined_applied = false;
+                    if (options.refine) {
+                        try {
+                            refined = refine_exercise1(
+                                basic.c, target, k, options.max_iterations,
+                                options.tolerance);
+                            refined_applied = true;
+                        } catch (const std::exception& e) {
+                            if (!refinement_warning_printed) {
+                                std::cerr
+                                    << "mandel-ray: warning: Exercise 1 refinement "
+                                       "skipped at m="
+                                    << m << ", k=" << k << ", j=" << j
+                                    << "; using the original point: " << e.what()
+                                    << '\n';
+                                refinement_warning_printed = true;
+                            }
+                            refined = basic;
+                            refined_applied = false;
+                        }
+                    }
+                    c = refined.c;
 
                     out << angle_text << ',' << angle.num << ',' << angle.den
                         << ',' << m << ',' << k << ',' << j << ','
                         << clean_zero(r) << ',' << clean_zero(c.real()) << ','
-                        << clean_zero(c.imag()) << ',' << result.iterations
-                        << ',' << clean_zero(result.residual) << '\n';
+                        << clean_zero(c.imag()) << ',' << basic.iterations
+                        << ','
+                        << (refined_applied ? refined.iterations : 0)
+                        << ',' << (refined_applied ? 1 : 0)
+                        << ',' << clean_zero(refined.residual) << '\n';
                     if (!out) {
                         throw std::runtime_error("failed while writing CSV data");
                     }
