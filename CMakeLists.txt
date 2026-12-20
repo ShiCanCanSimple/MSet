@@ -14,12 +14,28 @@ find_path(MPFR_INCLUDE_DIR NAMES mpfr.h)
 find_library(MPFR_LIBRARY NAMES mpfr)
 find_path(GMP_INCLUDE_DIR NAMES gmp.h)
 find_library(GMP_LIBRARY NAMES gmp)
+find_library(GMPXX_LIBRARY NAMES gmpxx)
 
 if(NOT MPFR_INCLUDE_DIR OR NOT MPFR_LIBRARY OR
-   NOT GMP_INCLUDE_DIR OR NOT GMP_LIBRARY)
+   NOT GMP_INCLUDE_DIR OR NOT GMP_LIBRARY OR NOT GMPXX_LIBRARY)
     message(FATAL_ERROR
-        "mandel-ray-mpfr requires MPFR and GMP development files "
-        "(mpfr.h, gmp.h, libmpfr, libgmp).")
+        "mandel-ray-mpfr, mandel-ray-landpoint and binfrac require MPFR/GMP "
+        "development files "
+        "(mpfr.h, gmp.h, gmpxx.h, libmpfr, libgmp, libgmpxx).")
+endif()
+
+add_executable(binfrac src/binfrac.cpp)
+target_compile_features(binfrac PRIVATE cxx_std_17)
+target_include_directories(binfrac PRIVATE
+    ${GMP_INCLUDE_DIR})
+target_link_libraries(binfrac PRIVATE
+    ${GMPXX_LIBRARY}
+    ${GMP_LIBRARY})
+
+if(MSVC)
+    target_compile_options(binfrac PRIVATE /W4 /O2)
+else()
+    target_compile_options(binfrac PRIVATE -Wall -Wextra -O2)
 endif()
 
 add_executable(mandel-ray-mpfr src/mandel_ray_mpfr.cpp)
@@ -35,6 +51,21 @@ if(MSVC)
     target_compile_options(mandel-ray-mpfr PRIVATE /W4 /O2)
 else()
     target_compile_options(mandel-ray-mpfr PRIVATE -Wall -Wextra -O2)
+endif()
+
+add_executable(mandel-ray-landpoint src/mandel_ray_landpoint.cpp)
+target_compile_features(mandel-ray-landpoint PRIVATE cxx_std_17)
+target_include_directories(mandel-ray-landpoint PRIVATE
+    ${MPFR_INCLUDE_DIR}
+    ${GMP_INCLUDE_DIR})
+target_link_libraries(mandel-ray-landpoint PRIVATE
+    ${MPFR_LIBRARY}
+    ${GMP_LIBRARY})
+
+if(MSVC)
+    target_compile_options(mandel-ray-landpoint PRIVATE /W4 /O2)
+else()
+    target_compile_options(mandel-ray-landpoint PRIVATE -Wall -Wextra -O2)
 endif()
 
 option(MANDEL_RAY_BUILD_VIEWER "Build the FLTK trajectory viewer" ON)

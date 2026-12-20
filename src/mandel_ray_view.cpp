@@ -14,6 +14,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -44,6 +46,7 @@ struct Point {
 struct Trajectory {
     std::string name;
     std::vector<Point> points;
+    std::vector<Point> land_points;
 };
 
 struct LoadReport {
@@ -190,6 +193,58 @@ std::string lower_ascii(std::string text) {
         }
     }
     return text;
+}
+
+bool ends_with(const std::string& text, const std::string& suffix) {
+    return text.size() >= suffix.size() &&
+           text.compare(text.size() - suffix.size(), suffix.size(), suffix) ==
+               0;
+}
+
+bool is_landpoint_name(const std::string& filename) {
+    const std::string lower = lower_ascii(filename);
+    return ends_with(lower, "_landpoin.csv") ||
+           ends_with(lower, "_landpoint.csv");
+}
+
+std::string landpoint_trajectory_name(const std::string& filename) {
+    static const std::string suffix_a = "_landpoin.csv";
+    static const std::string suffix_b = "_landpoint.csv";
+    const std::string lower = lower_ascii(filename);
+    if (ends_with(lower, suffix_a)) {
+        return filename.substr(0, filename.size() - suffix_a.size()) + ".csv";
+    }
+    if (ends_with(lower, suffix_b)) {
+        return filename.substr(0, filename.size() - suffix_b.size()) + ".csv";
+    }
+    return {};
+}
+
+std::string path_key(const std::filesystem::path& path) {
+    std::error_code ec;
+    const std::filesystem::path absolute =
+        std::filesystem::absolute(path, ec);
+    if (ec) {
+        return path.lexically_normal().string();
+    }
+    return absolute.lexically_normal().string();
+}
+
+std::filesystem::path sibling_landpoint_path(
+    const std::filesystem::path& trajectory_path) {
+    const std::string stem = trajectory_path.stem().string();
+    const std::filesystem::path directory = trajectory_path.parent_path();
+    const std::filesystem::path primary = directory / (stem + "_landpoin.csv");
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(primary, ec) && !ec) {
+        return primary;
+    }
+    const std::filesystem::path alternate =
+        directory / (stem + "_landpoint.csv");
+    if (std::filesystem::is_regular_file(alternate, ec) && !ec) {
+        return alternate;
+    }
+    return {};
 }
 
 std::vector<std::string> split_csv_line(const std::string& line) {
@@ -391,7 +446,23 @@ bool load_csv_file(const std::filesystem::path& path, Trajectory& trajectory,
 
 LoadReport load_inputs(const std::vector<std::filesystem::path>& inputs) {
     LoadReport report;
-    std::vector<std::filesystem::path> files;
+    std::vector<std::filesystem::path> trajectory_files;
+    std::vector<std::filesystem::path> land_files;
+    std::set<std::string> seen_trajectory_files;
+    std::set<std::string> seen_land_files;
+
+    auto add_trajectory_file = [&](const std::filesystem::path& path) {
+        const std::string key = path_key(path);
+        if (seen_trajectory_files.insert(key).second) {
+            trajectory_files.push_back(path);
+        }
+    };
+    auto add_land_file = [&](const std::filesystem::path& path) {
+        const std::string key = path_key(path);
+        if (seen_land_files.insert(key).second) {
+            land_files.push_back(path);
+        }
+    };
 
     for (const std::filesystem::path& input : inputs) {
         std::error_code ec;
@@ -437,23 +508,92 @@ LoadReport load_inputs(const std::vector<std::filesystem::path>& inputs) {
                 report.warnings.push_back(input.string() +
                                           ": no CSV files in directory");
             }
-            files.insert(files.end(), local.begin(), local.end());
+            for (const std::filesystem::path& path : local) {
+                if (is_landpoint_name(path.filename().string())) {
+                    add_land_file(path);
+                } else {
+                    add_trajectory_file(path);
+                }
+            }
         } else if (std::filesystem::is_regular_file(status)) {
-            files.push_back(input);
+            if (is_landpoint_name(input.filename().string())) {
+                add_land_file(input);
+            } else {
+                add_trajectory_file(input);
+            }
         } else {
             report.warnings.push_back(input.string() +
                                       ": not a regular file or directory");
         }
     }
 
-    for (const std::filesystem::path& file : files) {
+    // If a trajectory CSV is given directly, automatically look for its
+    // sibling landing-point CSV.
+    const std::size_t trajectory_count = trajectory_files.size();
+    for (std::size_t i = 0; i < trajectory_count; ++i) {
+        const std::filesystem::path sibling =
+            sibling_landpoint_path(trajectory_files[i]);
+        if (!sibling.empty()) {
+            add_land_file(sibling);
+        }
+    }
+
+    // Conversely, if a landing-point CSV is given directly, also load its
+    // trajectory CSV when it exists.
+    const std::size_t land_count = land_files.size();
+    for (std::size_t i = 0; i < land_count; ++i) {
+        const std::filesystem::path& land_file = land_files[i];
+        const std::string base_name =
+            landpoint_trajectory_name(land_file.filename().string());
+        if (base_name.empty()) {
+            continue;
+        }
+        const std::filesystem::path expected =
+            land_file.parent_path() / base_name;
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(expected, ec) && !ec) {
+            add_trajectory_file(expected);
+        }
+    }
+
+    std::map<std::string, std::size_t> trajectory_index;
+    for (const std::filesystem::path& file : trajectory_files) {
         Trajectory trajectory;
         std::string error;
         if (!load_csv_file(file, trajectory, error)) {
             report.warnings.push_back(file.string() + ": " + error);
             continue;
         }
+        trajectory_index[path_key(file)] = report.trajectories.size();
         report.trajectories.push_back(std::move(trajectory));
+    }
+
+    for (const std::filesystem::path& file : land_files) {
+        Trajectory landing;
+        std::string error;
+        if (!load_csv_file(file, landing, error)) {
+            report.warnings.push_back(file.string() + ": " + error);
+            continue;
+        }
+        const std::string base_name =
+            landpoint_trajectory_name(file.filename().string());
+        const std::filesystem::path expected =
+            base_name.empty() ? file : file.parent_path() / base_name;
+        const std::string key = path_key(expected);
+        const auto found = trajectory_index.find(key);
+        if (found != trajectory_index.end()) {
+            std::vector<Point>& target =
+                report.trajectories[found->second].land_points;
+            target.insert(target.end(), landing.points.begin(),
+                          landing.points.end());
+        } else {
+            Trajectory synthetic;
+            synthetic.name =
+                base_name.empty() ? landing.name : base_name;
+            synthetic.land_points = std::move(landing.points);
+            trajectory_index[key] = report.trajectories.size();
+            report.trajectories.push_back(std::move(synthetic));
+        }
     }
     return report;
 }
@@ -600,7 +740,14 @@ public:
         std::size_t max_digits = 0;
         for (const Trajectory& trajectory : trajectories_) {
             total_points_ += trajectory.points.size();
+            total_land_points_ += trajectory.land_points.size();
             for (const Point& point : trajectory.points) {
+                max_digits =
+                    std::max(max_digits, mantissa_digit_count(point.x_text));
+                max_digits =
+                    std::max(max_digits, mantissa_digit_count(point.y_text));
+            }
+            for (const Point& point : trajectory.land_points) {
                 max_digits =
                     std::max(max_digits, mantissa_digit_count(point.x_text));
                 max_digits =
@@ -984,6 +1131,21 @@ private:
                     max_y = std::max(max_y, point.y);
                 }
             }
+            for (const Point& point : trajectory.land_points) {
+                if (!std::isfinite(point.x) || !std::isfinite(point.y)) {
+                    continue;
+                }
+                if (!any) {
+                    any = true;
+                    min_x = max_x = point.x;
+                    min_y = max_y = point.y;
+                } else {
+                    min_x = std::min(min_x, point.x);
+                    max_x = std::max(max_x, point.x);
+                    min_y = std::min(min_y, point.y);
+                    max_y = std::max(max_y, point.y);
+                }
+            }
         }
 
         if (!any) {
@@ -1101,9 +1263,9 @@ private:
         }
 
         std::vector<std::pair<double, double>> relative;
-        relative.reserve(total_points_);
-        for (const Trajectory& trajectory : trajectories_) {
-            for (const Point& point : trajectory.points) {
+        relative.reserve(total_points_ + total_land_points_);
+        auto append_relative = [&](const std::vector<Point>& points) {
+            for (const Point& point : points) {
                 if (mpfr_set_str(endpoint_x.get(), point.x_text.c_str(), 10,
                                  MPFR_RNDN) != 0 ||
                     mpfr_set_str(endpoint_y.get(), point.y_text.c_str(), 10,
@@ -1122,14 +1284,26 @@ private:
                 }
                 relative.emplace_back(relative_x, relative_y);
             }
+            return true;
+        };
+        for (const Trajectory& trajectory : trajectories_) {
+            if (!append_relative(trajectory.points) ||
+                !append_relative(trajectory.land_points)) {
+                return false;
+            }
         }
-        if (relative.size() != total_points_) {
+        if (relative.size() != total_points_ + total_land_points_) {
             return false;
         }
 
         std::size_t index = 0;
         for (Trajectory& trajectory : trajectories_) {
             for (Point& point : trajectory.points) {
+                point.x = relative[index].first;
+                point.y = relative[index].second;
+                ++index;
+            }
+            for (Point& point : trajectory.land_points) {
                 point.x = relative[index].first;
                 point.y = relative[index].second;
                 ++index;
@@ -1310,9 +1484,16 @@ private:
         fl_draw("Drag: pan | Wheel: zoom | R: fit | C: origin | F5: recompute M-set | M: M-set | Q: quit",
                 16, 43);
 
-        char info[128];
-        std::snprintf(info, sizeof(info), "%zu trajectories | %zu points",
-                      trajectories_.size(), total_points_);
+        char info[160];
+        if (total_land_points_ > 0) {
+            std::snprintf(info, sizeof(info),
+                          "%zu trajectories | %zu points | %zu landing",
+                          trajectories_.size(), total_points_,
+                          total_land_points_);
+        } else {
+            std::snprintf(info, sizeof(info), "%zu trajectories | %zu points",
+                          trajectories_.size(), total_points_);
+        }
         int info_width = 0;
         int info_height = 0;
         fl_measure(info, info_width, info_height, 0);
@@ -1412,6 +1593,13 @@ private:
                     ++count;
                 }
             }
+            for (const Point& point : trajectory.land_points) {
+                int px = 0;
+                int py = 0;
+                if (visible_point(point, plot, px, py)) {
+                    ++count;
+                }
+            }
         }
         return count;
     }
@@ -1499,6 +1687,24 @@ private:
             if (point_on_screen(points.back(), plot, px, py)) {
                 fl_pie(px - 3, py - 3, 7, 7, 0.0, 360.0);
             }
+        }
+
+        for (std::size_t i = 0; i < trajectories_.size(); ++i) {
+            if (trajectories_[i].land_points.empty()) {
+                continue;
+            }
+            fl_color(trajectory_color(i));
+            fl_line_style(FL_SOLID, 2);
+            for (const Point& point : trajectories_[i].land_points) {
+                int px = 0;
+                int py = 0;
+                if (!point_on_screen(point, plot, px, py)) {
+                    continue;
+                }
+                fl_line(px - 6, py - 6, px + 6, py + 6);
+                fl_line(px - 6, py + 6, px + 6, py - 6);
+            }
+            fl_line_style(0);
         }
     }
 
@@ -1647,18 +1853,23 @@ private:
 
         const int max_rows =
             std::max(1, (plot.h - 16 - 2 * padding) / line_height);
+        const bool has_landing = total_land_points_ > 0;
+        const int landing_rows = (has_landing && max_rows > 1) ? 1 : 0;
+        const int trajectory_row_limit = max_rows - landing_rows;
         const int total = static_cast<int>(trajectories_.size());
         int count = total;
         bool truncated = false;
-        if (count > max_rows) {
-            if (max_rows > 1) {
-                count = max_rows - 1;
+        if (count > trajectory_row_limit) {
+            if (trajectory_row_limit > 1) {
+                count = trajectory_row_limit - 1;
                 truncated = true;
-            } else {
+            } else if (trajectory_row_limit == 1) {
                 count = 1;
+            } else {
+                count = 0;
             }
         }
-        if (count < 1) {
+        if (count < 1 && landing_rows == 0) {
             return;
         }
 
@@ -1680,9 +1891,15 @@ private:
             fl_measure(more_text, tw, th, 0);
             text_width = std::max(text_width, tw);
         }
+        if (landing_rows != 0) {
+            int tw = 0;
+            int th = 0;
+            fl_measure("landing point", tw, th, 0);
+            text_width = std::max(text_width, tw);
+        }
         text_width = std::min(text_width, max_text_width);
 
-        const int rows = count + (truncated ? 1 : 0);
+        const int rows = count + (truncated ? 1 : 0) + landing_rows;
         const int box_width = 2 * padding + swatch + gap + text_width;
         const int box_height = 2 * padding + rows * line_height;
         int box_x = plot.x + plot.w - box_width - 8;
@@ -1716,6 +1933,23 @@ private:
             fl_color(muted_text_color());
             fl_draw(more_text, box_x + padding,
                     box_y + padding + count * line_height + line_height - 3);
+        }
+        if (landing_rows != 0) {
+            const int row_index = count + (truncated ? 1 : 0);
+            const int row_y = box_y + padding + row_index * line_height;
+            const int marker_x = box_x + padding + swatch / 2;
+            const int marker_y = row_y + 3 + swatch / 2;
+            fl_color(text_color());
+            fl_line_style(FL_SOLID, 2);
+            fl_line(marker_x - 4, marker_y - 4, marker_x + 4,
+                    marker_y + 4);
+            fl_line(marker_x - 4, marker_y + 4, marker_x + 4,
+                    marker_y - 4);
+            fl_line_style(0);
+            const std::string label =
+                truncate_text("landing point", text_width);
+            fl_draw(label.c_str(), box_x + padding + swatch + gap,
+                    row_y + line_height - 3);
         }
     }
 
@@ -1832,6 +2066,7 @@ private:
 
     std::vector<Trajectory> trajectories_;
     std::size_t total_points_ = 0;
+    std::size_t total_land_points_ = 0;
     View view_;
     bool show_legend_ = true;
     bool dragging_ = false;
@@ -1860,6 +2095,9 @@ void print_usage(std::ostream& output) {
         << "\n"
         << "View Mandelbrot external-ray trajectories from CSV files.\n"
         << "Directories are scanned for *.csv files (not recursive).\n"
+        << "Each trajectory automatically loads its sibling\n"
+        << "<name>_landpoin.csv (or <name>_landpoint.csv) landing point when\n"
+        << "present; landing points are drawn as x markers.\n"
         << "\n"
         << "Controls:\n"
         << "  Left-drag             pan\n"
@@ -1919,11 +2157,14 @@ int main(int argc, char** argv) {
         }
 
         std::size_t total_points = 0;
+        std::size_t total_land_points = 0;
         for (const Trajectory& trajectory : report.trajectories) {
             total_points += trajectory.points.size();
+            total_land_points += trajectory.land_points.size();
         }
         std::cerr << "mandel-ray-view: loaded " << report.trajectories.size()
-                  << " trajectories, " << total_points << " points\n";
+                  << " trajectories, " << total_points << " points, "
+                  << total_land_points << " landing points\n";
 
         Fl_Double_Window window(1100, 760, "Mandelbrot Ray Viewer");
         TrajectoryViewer viewer(0, 0, window.w(), window.h(),

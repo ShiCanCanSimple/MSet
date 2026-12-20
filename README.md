@@ -2,8 +2,9 @@
 
 用 `doc/mandel-exray.pdf` 中的 Newton 迭代算法计算 Mandelbrot 集外射线上的点，并在原算法
 结果的基础上用论文 Exercise 1 的方法进一步修正精度，输出 CSV。仓库同时提供 `double`
-版本 `mandel-ray`、MPFR 任意精度版本 `mandel-ray-mpfr`，以及用 FLTK 编写的轨迹查看器
-`mandel-ray-view`。
+版本 `mandel-ray`、MPFR 任意精度版本 `mandel-ray-mpfr`、MPFR 任意精度落点计算工具
+`mandel-ray-landpoint`、用 FLTK 编写的轨迹查看器 `mandel-ray-view`，以及基于 GMP 的
+任意精度二进制小数/拼接工具 `binfrac`。
 
 ## 构建
 
@@ -12,9 +13,10 @@ cmake -S . -B build
 cmake --build build
 ```
 
-`mandel-ray-mpfr` 需要 MPFR 和 GMP 的开发文件（例如 Debian/Ubuntu 上的
-`libmpfr-dev`、`libgmp-dev`）。CMake 找不到 `mpfr.h`、`gmp.h`、`libmpfr` 或
-`libgmp` 时会报错。
+`mandel-ray-mpfr`、`mandel-ray-landpoint` 和 `binfrac` 需要 MPFR 和 GMP 的开发文件
+（例如 Debian/Ubuntu 上的 `libmpfr-dev`、`libgmp-dev`；后者也提供 GMP 的 C++ 绑定
+`gmpxx.h` 和 `libgmpxx`）。CMake 找不到 `mpfr.h`、`gmp.h`、`gmpxx.h`、`libmpfr`、
+`libgmp` 或 `libgmpxx` 时会报错。
 
 `mandel-ray-view` 需要 FLTK 1.3 和 X11 开发文件（例如 Debian/Ubuntu 上的
 `libfltk1.3-dev libx11-dev libxext-dev libxft-dev libxinerama-dev libxcursor-dev
@@ -33,7 +35,67 @@ MPFR 和 GMP，因此也需要上文列出的 MPFR/GMP 开发文件。
 ```sh
 g++ -std=c++17 -O2 -Wall -Wextra src/mandel_ray.cpp -o mandel-ray
 g++ -std=c++17 -O2 -Wall -Wextra src/mandel_ray_mpfr.cpp -o mandel-ray-mpfr -lmpfr -lgmp
+g++ -std=c++17 -O2 -Wall -Wextra src/mandel_ray_landpoint.cpp -o mandel-ray-landpoint -lmpfr -lgmp
+g++ -std=c++17 -O2 -Wall -Wextra src/binfrac.cpp -o binfrac -lgmpxx -lgmp
 ```
+
+## 二进制小数与拼接工具（binfrac）
+
+`binfrac` 使用 GMP 的 `mpz_class` 完成所有整数运算，输入中的分子、分母和拼接阶数
+`n` 可以是任意大的十进制整数。它支持以下调用形式：
+
+```sh
+./build/binfrac <X/Y>                       # 分数 -> 二进制小数
+./build/binfrac <.A^B|.A|.^A|^A>            # 二进制小数 -> 最简分数
+./build/binfrac MSS<n> .^A .^B              # MSS 拼接
+./build/binfrac F<n> .^A .^B                # F 拼接
+./build/binfrac Finf .^A .^B                # F 拼接的 n -> inf 极限
+./build/binfrac L+ .^A .^B .^C .^D          # 左拼接
+./build/binfrac R+ .^A .^B .^C .^D          # 右拼接
+```
+
+记号 `.A^B` 表示二进制小数 `0.A B B B...`，其中 `A` 为预周期、`B` 为循环节；
+省略 `^B` 的 `.A` 表示有限二进制小数，纯循环 `.^B` 可以省略点写成 `^B`。
+`0` 写作 `.^0`，`1` 写作 `.^1`。操作数 `.^A`、`.^B`、`.^C`、`.^D` 必须非空。
+
+示例：
+
+```text
+$ ./build/binfrac 3/7
+binary: .^011
+$ ./build/binfrac .^011
+fraction: 3/7
+$ ./build/binfrac MSS2 .^0 .^1
+binary: .^0110, .^1001
+fraction: 2/5, 3/5
+$ ./build/binfrac F3 .^0 .^1
+binary: .^0111, .^1000
+fraction: 7/15, 8/15
+$ ./build/binfrac Finf .^01 .^10
+binary: .01^10, .10^01
+fraction: 5/12, 7/12
+$ ./build/binfrac L+ .^0 .^1 .^01 .^10
+binary: .^010, .^101
+fraction: 2/7, 5/7
+$ ./build/binfrac R+ .^0 .^1 .^01 .^10
+binary: .^001, .^110
+fraction: 1/7, 6/7
+```
+
+- 分数转二进制时输出最短预周期和最短循环节；分母只含因子 2 时输出有限形式
+  `.A`；`0` 和 `1` 按约定分别输出 `.^0`、`.^1`。
+- 二进制转分数时，`.A`、`.A^B`、`.^B` 和 `^B` 都接受，输出总是约分后的最简分数
+   `p/q`，包括 `0/1` 和 `1/1`。
+- 拼接操作数只接受纯循环形式 `.^A`。拼接按输入字符串原样进行，不会先把循环节约简为
+  最短周期；输出二进制串保留规则得到的拼接形式，输出分数则总是约分后的结果。
+- `Finf` 是 `F<n>` 在 `n -> inf` 时的极限：`F<n>` 的两个循环节分别为 `A` 后接 `n`
+  个 `B`、`B` 后接 `n` 个 `A`，所以 `Finf(.^A, .^B) = (.A^B, .B^A)`。例如
+  `Finf(.^0, .^1) = (.0^1, .1^0) = (1/2, 1/2)`，这里 `.0^1` 与 `.1^0` 都是
+  值为 `1/2` 的非最短表示，输出保留极限公式中的形式。
+- `L+` 的规则为 `(.^A, .^B) L+ (.^C, .^D) = (.^AD, .^BC)`；`R+` 的规则为
+  `(.^A, .^B) R+ (.^C, .^D) = (.^AC, .^BD)`。
+- 单个输出二进制串上限为 `64 Mi` 位，超过时会报错，避免误输入导致内存耗尽。
+- 出错时错误信息写到标准错误，程序返回非零状态；`--help` 显示用法。
 
 ## 用法
 
@@ -112,6 +174,68 @@ MPFR 版可以继续计算双精度版在较大深度下因舍入而无法计算
 例如默认的 256 位精度可以计算 `1/2` 射线到 `D = 100`，但这不是理论保证；可以通过
 `-P` 提高精度。精度提高后运行时间和内存占用也会增加。
 
+## 落点计算工具
+
+`mandel-ray-landpoint` 读取外射线轨迹 CSV，计算该外射线的落点（landing point），并用
+MPFR 任意精度写出 `<p>_<q>_landpoin.csv`。每个输入轨迹文件与一个输出文件一一对应。
+
+```sh
+./build/mandel-ray-landpoint [选项] <轨迹.csv | 目录> [...]
+```
+
+每个参数可以是轨迹 CSV 文件或目录。目录只扫描直接子级中的 `*.csv` 文件（不递归）；
+以 `_landpoin.csv` 或 `_landpoint.csv` 结尾的文件会被识别为落点文件并跳过，不会被
+重复当作轨迹输入。角度优先取自 CSV 的 `angle` 列，其次 `p`、`q` 列；如果都没有，则
+从文件名 `p_q.csv` 解析。轨迹最后若干行的 `re`/`im` 用作初值。输出默认写在输入轨迹
+所在目录，也可以用 `-o` 统一指定。
+
+| 选项 | 含义 | 默认值 |
+| --- | --- | --- |
+| `-P, --precision BITS` | MPFR 尾数精度（二进制位） | `256` |
+| `-L, --max-iterations N` | Newton 最大迭代次数 | `100` |
+| `-t, --tolerance T` | Newton 步长收敛阈值 | `2^-(P-16)` |
+| `-o, --output-dir DIR` | 输出目录 | 输入轨迹所在目录 |
+| `-h, --help` | 显示帮助 | |
+
+示例：
+
+```sh
+./build/mandel-ray-landpoint -o out output/1_3.csv
+./build/mandel-ray-landpoint -P 512 -o out-mpfr output
+./build/mandel-ray-landpoint output/1_2.csv
+```
+
+输出 CSV 的表头为：
+
+`angle,p,q,type,angle_preperiod,angle_period,cycle_period,re,im,newton_iterations,residual`
+
+其中 `angle`、`p`、`q` 是归一化并约分后的角度；`type` 为 `parabolic`（周期角，即 `q`
+为奇数）或 `misiurewicz`（预周期角，即 `q` 为偶数）；`angle_preperiod`、`angle_period`
+是角度在倍增映射下的预周期和最终周期；`cycle_period` 是落点参数对应的临界轨道或
+抛物/中性周期的周期；`re`、`im` 是落点参数 `c`；`newton_iterations` 和 `residual` 是
+最后一次 Newton 迭代的步数和残差。数值按与 `mandel-ray-mpfr` 相同的十进制位数输出。
+
+计算使用角度的精确组合信息选择正确的代数根：
+
+- **周期角（`q` 为奇数）**：角度在倍增下的周期为 `n = ord_q(2)`。落点是周期 `n` 的
+  双曲分量的根，具有周期 `d`（`d | n`）的中性周期，其乘子 `ζ` 是单位根。实现先由
+  kneading 序列和角度的内部地址（internal address）确定 `d` 与 `ζ`，再解方程组
+  `f_c^d(z) = z`、`(f_c^d)'(z) = ζ`。初值的 `c` 来自轨迹末端及其 Aitken 外推，`z`
+  通过对动力射线做逆迭代得到；Newton 使用带回溯的线搜索，并检查最终 `z` 的精确周期
+  为 `d`。
+- **预周期角（`q` 为偶数）**：写 `q = 2^s q_0`（`q_0` 为奇数），角度的预周期为 `s`，
+  最终周期为 `n = ord_{q_0}(2)`。落点是 Misiurewicz 参数，临界点 `0` 的预周期为
+  `s + 1`；临界轨道的最终周期 `d` 由角度的 kneading 序列的周期部分确定（`d` 可能
+  整除 `n`，例如 `5/12` 的落点为周期 1 的临界轨道）。实现解方程
+  `f_c^{s+1+d}(0) = f_c^{s+1}(0)`，并检查临界轨道的精确预周期和精确最终周期。
+
+多个代数根都通过从轨迹末端出发的 Newton 收敛、精确轨道校验以及到轨迹末端的距离来
+选取；代数和组合信息不会随便选取一个周期点。内置组合周期上限为 1024，预周期加周期
+上限为 100000。若输入轨迹太短或末端离落点太远，导致 Newton 无法收敛或无法校验出
+正确的精确轨道，程序会在标准错误输出报告该文件并跳过它；此时可以用更深的轨迹重试。
+如果同一输出目录内多个输入轨迹对应相同角度，输出文件名会冲突；先处理的文件会成功，
+后续冲突文件会被报告并跳过。
+
 ## 轨迹查看器
 
 `mandel-ray-view` 是可选的 FLTK 图形程序：
@@ -121,9 +245,12 @@ MPFR 版可以继续计算双精度版在较大深度下因舍入而无法计算
 ```
 
 每个参数可以是 CSV 文件或目录。目录只扫描直接子级中的 `*.csv` 文件（不递归），并按
-路径排序；每个 CSV 当作一条轨迹。CSV 表头需含 `re`、`im` 两列，或备用 `x`、`y`
-两列；列名大小写不敏感，支持 BOM、引号字段和 CRLF。缺少文件、无法解析的文件或不合法
-的行会在标准错误输出警告并被跳过；如果没有任何有效轨迹，程序以非零状态退出。
+路径排序；以 `_landpoin.csv` 或 `_landpoint.csv` 结尾的文件被识别为落点文件，其余
+CSV 当作轨迹。每个轨迹 CSV 会自动尝试加载同目录的 `<同名>_landpoin.csv`（也接受
+`_landpoint.csv`）；直接传入落点文件时也会尝试加载同目录的对应轨迹 CSV。轨迹和落点
+文件的表头都需含 `re`、`im` 两列，或备用 `x`、`y` 两列；列名大小写不敏感，支持
+BOM、引号字段和 CRLF。缺少文件、无法解析的文件或不合法的行会在标准错误输出警告
+并被跳过；如果没有任何有效数据，程序以非零状态退出。
 
 ```sh
 ./build/mandel-ray-view 1_3.csv
@@ -153,12 +280,14 @@ MPFR 版可以继续计算双精度版在较大深度下因舍入而无法计算
 | `+` / `-` | 以视图中心缩放 |
 | `Q` / `Esc` | 退出 |
 
-窗口中以方块标出每条轨迹的起点、圆点标出终点；右上角图例显示文件名和颜色，底部状态栏
+窗口中以方块标出每条轨迹的起点、圆点标出终点，对应落点文件中的点以叉号 `x` 标出并
+使用同一轨迹的颜色；右上角图例显示文件名、颜色和 `landing point` 标记，底部状态栏
 显示当前光标位置的世界坐标。按 `C` 后，程序选择终点离当前视图中心最近的那条轨迹，
 把它的终点作为原点：先按原始十进制文本用 MPFR 计算每个点的 `坐标 - 新原点`，再把结果
 转为 `double` 用于显示；视图中心移到新原点，坐标轴和状态栏坐标随之变为相对坐标，左上角
 面板显示所选终点的完整精度坐标和轨迹文件名。未按 `C` 时，查看器内部仍用 `double` 保存
-和绘制坐标，因此读取 MPFR CSV 时会把其中的长小数舍入到 `double` 精度用于显示。
+和绘制坐标，因此读取 MPFR CSV 时会把其中的长小数舍入到 `double` 精度用于显示。适配
+全部轨迹（`R`）和可见点计数也会包含落点；按 `C` 时落点同样按原始文本做相对坐标换算。
 
 当前视图内可见的轨迹点少于 5 个时，程序会给可见的轨迹点加上小圆点标记（起点和终点
 本来就以方块和圆点标出），并在绘图区底部提示 `No more detail available`。标记和提示
