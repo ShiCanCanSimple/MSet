@@ -1919,6 +1919,200 @@ bool bottcher_angle(double c_re, double c_im, int max_iterations,
     return true;
 }
 
+// The series used by bottcher_angle() takes the principal argument of every
+// factor (1 + c / z_k^2).  That does not follow the branch of the Böttcher
+// coordinate that is normalized at infinity: when an orbit shadows a
+// repelling cycle (as it does near a Misiurewicz parameter) factors can cross
+// the negative real axis and the principal-argument series picks up a
+// spurious multiple of 2*pi.  The error is not small compared with the width
+// of a zoomed-in visible angle arc, and it can make the arc collapse.
+//
+// Instead, continue the complex logarithmic derivative
+//     d/dc log(phi_c(c)) = lim 2^(-(n-1)) z_n'(c) / z_n(c)
+// from the sample point to a far-away point, where the principal-argument
+// series is guaranteed to have the correct branch because |c| > 2 keeps every
+// factor 1 + c / z_k^2 in the right half-plane.  The logarithmic derivative
+// is single-valued, so any path in the exterior of the Mandelbrot set can be
+// used; following the gradient of log|phi| keeps the path in the exterior.
+
+struct BottcherState {
+    double potential = 0.0;
+    std::complex<double> derivative = {0.0, 0.0};
+};
+
+bool evaluate_bottcher_state(const std::complex<double>& c, int max_iterations,
+                             BottcherState& state) {
+    if (!std::isfinite(c.real()) || !std::isfinite(c.imag()) ||
+        !(std::abs(c) > 0.0)) {
+        return false;
+    }
+
+    std::complex<double> z = c;
+    std::complex<double> derivative = 1.0 / c; // n = 1: z_1 = c, z_1' = 1
+    int n = 1;
+    while (n < max_iterations && std::norm(z) <= 1.0e16) {
+        const std::complex<double> square = z * z;
+        const std::complex<double> denominator = square + c;
+        if (denominator == std::complex<double>(0.0, 0.0)) {
+            return false;
+        }
+        // normalized derivative D_n = 2^(-(n-1)) z_n' / z_n
+        const double power = std::ldexp(1.0, -n);
+        derivative = (square * derivative + power) / denominator;
+        z = denominator;
+        ++n;
+    }
+    if (std::norm(z) <= 1.0e16) {
+        return false;
+    }
+
+    const double scale = std::ldexp(1.0, -(n - 1));
+    state.potential = std::log(std::abs(z)) * scale;
+    state.derivative = derivative;
+    return true;
+}
+
+bool point_is_exterior(const std::complex<double>& c, int max_iterations) {
+    std::complex<double> z(0.0, 0.0);
+    for (int k = 0; k < max_iterations; ++k) {
+        z = z * z + c;
+        if (std::norm(z) > 4.0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+constexpr double kPathTargetRadius = 2.2;
+constexpr double kPathMaxStep = 0.05;
+constexpr double kPathMinStep = 1e-13;
+constexpr int kPathSafetySamples = 8;
+constexpr int kPathMaxAttempts = 80;
+constexpr int kPathMaxSegments = 20000;
+
+// 8-point Gauss-Legendre nodes/weights on [-1, 1], symmetric.
+constexpr double kGaussNodes[4] = {
+    0.1834346424956498, 0.5255324099163290,
+    0.7966664774136267, 0.9602898564975363};
+constexpr double kGaussWeights[4] = {
+    0.3626837833783620, 0.3137066458778873,
+    0.2223810344533745, 0.1012285362903763};
+
+bool integrate_derivative_segment(const std::complex<double>& a,
+                                  const std::complex<double>& b,
+                                  int max_iterations,
+                                  std::complex<double>& integral) {
+    const std::complex<double> midpoint = 0.5 * (a + b);
+    const std::complex<double> half = 0.5 * (b - a);
+    std::complex<double> sum(0.0, 0.0);
+    for (int i = 0; i < 4; ++i) {
+        for (int sign : {-1, 1}) {
+            const std::complex<double> point =
+                midpoint + half * (static_cast<double>(sign) * kGaussNodes[i]);
+            BottcherState state;
+            if (!evaluate_bottcher_state(point, max_iterations, state)) {
+                return false;
+            }
+            sum += kGaussWeights[i] * state.derivative;
+        }
+    }
+    integral = half * sum;
+    return true;
+}
+
+bool try_robust_bottcher_angle(const std::complex<double>& start,
+                               int max_iterations, double step_factor,
+                               double& turns) {
+    std::vector<std::complex<double>> path;
+    path.reserve(256);
+    path.push_back(start);
+    std::complex<double> current = start;
+
+    while (std::abs(current) < kPathTargetRadius) {
+        BottcherState state;
+        if (!evaluate_bottcher_state(current, max_iterations, state)) {
+            return false;
+        }
+        const double magnitude = std::abs(state.derivative);
+        if (!(magnitude > 0.0) || !(state.potential > 0.0)) {
+            return false;
+        }
+        const std::complex<double> direction =
+            std::conj(state.derivative) / magnitude;
+        double step = std::min(
+            kPathMaxStep,
+            std::max(1e-12, step_factor * state.potential / magnitude));
+        bool accepted = false;
+        for (int attempt = 0; attempt < kPathMaxAttempts; ++attempt) {
+            const std::complex<double> next = current + direction * step;
+            bool safe = true;
+            for (int i = 1; i <= kPathSafetySamples; ++i) {
+                const double t =
+                    static_cast<double>(i) / kPathSafetySamples;
+                const std::complex<double> probe =
+                    current + (next - current) * t;
+                if (!point_is_exterior(probe, max_iterations)) {
+                    safe = false;
+                    break;
+                }
+            }
+            if (safe) {
+                current = next;
+                path.push_back(current);
+                accepted = true;
+                break;
+            }
+            step *= 0.5;
+            if (step < kPathMinStep) {
+                break;
+            }
+        }
+        if (!accepted) {
+            return false;
+        }
+        if (path.size() > static_cast<std::size_t>(kPathMaxSegments)) {
+            return false;
+        }
+    }
+
+    std::complex<double> integral(0.0, 0.0);
+    for (std::size_t i = 0; i + 1 < path.size(); ++i) {
+        std::complex<double> segment;
+        if (!integrate_derivative_segment(path[i], path[i + 1],
+                                          max_iterations, segment)) {
+            return false;
+        }
+        integral += segment;
+    }
+
+    double far_turns = 0.0;
+    if (!bottcher_angle(path.back().real(), path.back().imag(),
+                        max_iterations, far_turns)) {
+        return false;
+    }
+    const double pi = 3.141592653589793238462643383279502884;
+    turns = far_turns - integral.imag() / (2.0 * pi);
+    turns -= std::floor(turns);
+    return turns >= 0.0 && turns < 1.0;
+}
+
+bool robust_bottcher_angle(double c_re, double c_im, int max_iterations,
+                           double& turns) {
+    const std::complex<double> c(c_re, c_im);
+    if (!std::isfinite(c_re) || !std::isfinite(c_im) || !(std::abs(c) > 0.0)) {
+        return false;
+    }
+    if (std::abs(c) >= kPathTargetRadius) {
+        return bottcher_angle(c_re, c_im, max_iterations, turns);
+    }
+    for (double factor : {1.0, 0.5, 0.25}) {
+        if (try_robust_bottcher_angle(c, max_iterations, factor, turns)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 infer::Angle angle_from_uint(std::uint64_t p, std::uint64_t q) {
     infer::Angle angle;
     mpz_set_ui(angle.num.value, static_cast<unsigned long>(p));
@@ -2122,7 +2316,7 @@ AngleArc bottcher_arc(double re_min, double re_max, double im_min,
     angles.reserve(static_cast<std::size_t>(samples) * 4);
     auto sample_point = [&](double re, double im) {
         double turns = 0.0;
-        if (bottcher_angle(re, im, max_iterations, turns)) {
+        if (robust_bottcher_angle(re, im, max_iterations, turns)) {
             angles.push_back(turns);
         }
     };
@@ -2166,8 +2360,7 @@ AngleArc bottcher_arc(double re_min, double re_max, double im_min,
     return arc;
 }
 
-static InferResult infer_once(const InferOptions& options,
-                              const InferOptions& view_options) {
+InferResult infer(const InferOptions& options) {
     InferResult result;
 
     const double re_min = options.re_min;
@@ -2189,9 +2382,13 @@ static InferResult infer_once(const InferOptions& options,
         return result;
     }
 
-    // Border sampling can miss a very thin exterior slit, so slightly widen
-    // the search arc; candidates are still validated by their landing point.
-    const double margin = std::max(arc.width * 0.05, 1e-15);
+    // Only a tiny tolerance beyond the sampled arc is allowed.  A wider
+    // margin admits rational angle groups whose rays lie completely outside
+    // the visible Böttcher-angle range; those are unrelated to the view (their
+    // rays only appear to bound it because the border samples jump across a
+    // very narrow exterior channel).  Such groups used to outrank the real
+    // visible group and report a landing point far outside the view.
+    const double margin = std::max(arc.width * 1e-4, 1e-15);
     double search_start = arc.start - margin;
     search_start -= std::floor(search_start);
     const double search_width =
@@ -2375,10 +2572,8 @@ static InferResult infer_once(const InferOptions& options,
     mpfr_set_ui_2exp(residual_limit.value, 1,
                      -static_cast<mpfr_exp_t>(residual_bits), MPFR_RNDN);
 
-    const double view_span_re = std::max(
-        1e-300, view_options.re_max - view_options.re_min);
-    const double view_span_im = std::max(
-        1e-300, view_options.im_max - view_options.im_min);
+    const double view_span_re = std::max(1e-300, re_max - re_min);
+    const double view_span_im = std::max(1e-300, im_max - im_min);
     const double inset_re = view_span_re * 1e-6;
     const double inset_im = view_span_im * 1e-6;
     const double digits = 50.0;
@@ -2389,6 +2584,7 @@ static InferResult infer_once(const InferOptions& options,
     double fallback_im = 0.0;
     std::string fallback_re_text;
     std::string fallback_im_text;
+    double fallback_distance = 0.0;
 
     std::size_t tested = 0;
     for (const FoundGroup& group : sorted) {
@@ -2419,20 +2615,32 @@ static InferResult infer_once(const InferOptions& options,
                 infer::format_mpfr(landing.c.re, static_cast<int>(digits));
             const std::string landing_im_text =
                 infer::format_mpfr(landing.c.im, static_cast<int>(digits));
-            if (!have_fallback) {
-                have_fallback = true;
-                fallback = group;
-                fallback_re = landing_re;
-                fallback_im = landing_im;
-                fallback_re_text = landing_re_text;
-                fallback_im_text = landing_im_text;
-            }
             const bool inside =
-                landing_re >= view_options.re_min - inset_re &&
-                landing_re <= view_options.re_max + inset_re &&
-                landing_im >= view_options.im_min - inset_im &&
-                landing_im <= view_options.im_max + inset_im;
+                landing_re >= re_min - inset_re &&
+                landing_re <= re_max + inset_re &&
+                landing_im >= im_min - inset_im &&
+                landing_im <= im_max + inset_im;
             if (!inside) {
+                const double dx = landing_re < re_min
+                                      ? re_min - landing_re
+                                      : (landing_re > re_max
+                                             ? landing_re - re_max
+                                             : 0.0);
+                const double dy = landing_im < im_min
+                                      ? im_min - landing_im
+                                      : (landing_im > im_max
+                                             ? landing_im - im_max
+                                             : 0.0);
+                const double distance = std::hypot(dx, dy);
+                if (!have_fallback || distance < fallback_distance) {
+                    have_fallback = true;
+                    fallback = group;
+                    fallback_re = landing_re;
+                    fallback_im = landing_im;
+                    fallback_distance = distance;
+                    fallback_re_text = landing_re_text;
+                    fallback_im_text = landing_im_text;
+                }
                 continue;
             }
 
@@ -2489,65 +2697,6 @@ static InferResult infer_once(const InferOptions& options,
     }
 
     result.message = "no candidate group produced a landing point";
-    return result;
-}
-
-InferResult infer(const InferOptions& options) {
-    // A small view around a high-preperiod Misiurewicz point may not expose
-    // the sectors of its landing rays on the border itself.  Retry with a
-    // larger sampling border around the same center while still requiring the
-    // landing point to lie inside the original view.
-    static constexpr double kScales[] = {1.0, 2.0, 4.0, 8.0};
-    InferResult first_failure;
-    bool have_failure = false;
-    InferResult first_fallback;
-    bool have_fallback = false;
-
-    const double center_re = 0.5 * (options.re_min + options.re_max);
-    const double center_im = 0.5 * (options.im_min + options.im_max);
-    const double half_re = 0.5 * (options.re_max - options.re_min);
-    const double half_im = 0.5 * (options.im_max - options.im_min);
-
-    for (double scale : kScales) {
-        InferOptions sample_options = options;
-        if (scale != 1.0) {
-            sample_options.re_min = center_re - half_re * scale;
-            sample_options.re_max = center_re + half_re * scale;
-            sample_options.im_min = center_im - half_im * scale;
-            sample_options.im_max = center_im + half_im * scale;
-        }
-
-        InferResult result = infer_once(sample_options, options);
-        result.sampling_scale = scale;
-        if (result.ok && result.landing_inside_view) {
-            if (scale != 1.0) {
-                char buffer[160];
-                std::snprintf(buffer, sizeof(buffer),
-                              "inference succeeded after enlarging the "
-                              "sampling border %.0fx",
-                              scale);
-                result.message = buffer;
-            }
-            return result;
-        }
-        if (result.ok && !have_fallback) {
-            first_fallback = result;
-            have_fallback = true;
-        }
-        if (!result.ok && !have_failure) {
-            first_failure = result;
-            have_failure = true;
-        }
-    }
-
-    if (have_fallback) {
-        return first_fallback;
-    }
-    if (have_failure) {
-        return first_failure;
-    }
-    InferResult result;
-    result.message = "inference failed";
     return result;
 }
 

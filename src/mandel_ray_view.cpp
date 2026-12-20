@@ -1338,6 +1338,48 @@ private:
         return true;
     }
 
+    // Widen the view just enough to show world point (x, y) together with
+    // the current view.  The point is kept inside with a margin so that the
+    // inferred landing marker is not clipped by the border.
+    bool include_world_point(double x, double y) {
+        const Rect plot = plot_rect();
+        double x0 = 0.0;
+        double x1 = 0.0;
+        double y0 = 0.0;
+        double y1 = 0.0;
+        if (!visible_world_rect(plot, x0, x1, y0, y1) ||
+            !std::isfinite(x) || !std::isfinite(y)) {
+            return false;
+        }
+        if (x >= x0 && x <= x1 && y >= y0 && y <= y1) {
+            return true;
+        }
+        const double margin_x = (x1 - x0) * 0.08;
+        const double margin_y = (y1 - y0) * 0.08;
+        const double new_x0 = std::min(x0, x - margin_x);
+        const double new_x1 = std::max(x1, x + margin_x);
+        const double new_y0 = std::min(y0, y - margin_y);
+        const double new_y1 = std::max(y1, y + margin_y);
+        const double span_x = new_x1 - new_x0;
+        const double span_y = new_y1 - new_y0;
+        if (!(span_x > 0.0) || !(span_y > 0.0) || plot.w <= 0 ||
+            plot.h <= 0) {
+            return false;
+        }
+        const double scale =
+            std::min(static_cast<double>(plot.w) / span_x,
+                     static_cast<double>(plot.h) / span_y);
+        if (!(scale > 0.0) || !std::isfinite(scale)) {
+            return false;
+        }
+        view_.center_x = 0.5 * (new_x0 + new_x1);
+        view_.center_y = 0.5 * (new_y0 + new_y1);
+        view_.scale = std::clamp(scale, kMinScale, kMaxScale);
+        hover_valid_ = false;
+        recompute_mandelbrot();
+        return true;
+    }
+
     void zoom_at(int px, int py, double factor) {
         if (!(factor > 0.0) || !std::isfinite(factor) ||
             !(view_.scale > 0.0) || !std::isfinite(view_.scale)) {
@@ -1411,8 +1453,23 @@ private:
                      "Böttcher-angle arc...\n";
         std::cout.flush();
 
-        const mandel_infer::InferResult result =
-            mandel_infer::infer(options);
+        mandel_infer::InferResult result = mandel_infer::infer(options);
+        if (result.ok && !result.landing_inside_view &&
+            !result.selected.angles.empty()) {
+            // The best inferred landing point lies outside the current view.
+            // Widen (and if necessary pan) the view so that it becomes
+            // visible together with the region the user was looking at.
+            const double landing_x =
+                result.selected.landing_re - origin_offset_x_;
+            const double landing_y =
+                result.selected.landing_im - origin_offset_y_;
+            if (include_world_point(landing_x, landing_y)) {
+                result.landing_inside_view = true;
+                result.message =
+                    "inference succeeded; view widened to include the "
+                    "landing point";
+            }
+        }
 
         if (result.arc.valid) {
             std::snprintf(buffer, sizeof(buffer),
@@ -1426,10 +1483,6 @@ private:
                       "[infer] searched %zu angles, found %zu multi-ray "
                       "group(s)\n",
                       result.candidates, result.groups);
-        std::cout << buffer;
-        std::snprintf(buffer, sizeof(buffer),
-                      "[infer] sampling border scale: %gx\n",
-                      result.sampling_scale);
         std::cout << buffer;
         std::cout << "[infer] result: " << result.message << '\n';
 

@@ -73,9 +73,6 @@ struct InferResult {
     std::size_t candidates = 0;
     std::size_t groups = 0;
     bool landing_inside_view = false;
-    // Linear scale of the border used for the Böttcher-angle scan relative to
-    // the requested view (1 means no automatic enlargement was needed).
-    double sampling_scale = 1.0;
     AngleGroup selected;
 };
 
@@ -87,12 +84,11 @@ AngleArc bottcher_arc(double re_min, double re_max, double im_min,
 
 // Reverse-infer the external angles associated with the current view:
 // scan the visible area for its Böttcher-angle arc, search within that arc
-// for groups of angles sharing a landing point, choose the group with the
-// largest angular span whose landing point falls inside the view, compute
-// its landing point and trace its external rays.  If the current view's
-// border does not yield such a group, the sampling border is enlarged by
-// factors 2, 4 and 8 around the same center while the landing point is still
-// required to lie inside the original view.
+// for groups of angles sharing a landing point, and test groups in descending
+// order of angular span.  The first group whose landing point falls inside the
+// view is selected and its external rays are traced.  If no tested group lands
+// inside the view, the group whose landing point is closest to the view is
+// returned with landing_inside_view set to false.
 InferResult infer(const InferOptions& options);
 
 } // namespace mandel_infer
