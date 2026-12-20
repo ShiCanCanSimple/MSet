@@ -3,8 +3,8 @@
 用 `doc/mandel-exray.pdf` 中的 Newton 迭代算法计算 Mandelbrot 集外射线上的点，并在原算法
 结果的基础上用论文 Exercise 1 的方法进一步修正精度，输出 CSV。仓库同时提供 `double`
 版本 `mandel-ray`、MPFR 任意精度版本 `mandel-ray-mpfr`、MPFR 任意精度落点计算工具
-`mandel-ray-landpoint`、用 FLTK 编写的轨迹查看器 `mandel-ray-view`，以及基于 GMP 的
-任意精度二进制小数/拼接工具 `binfrac`。
+`mandel-ray-landpoint`、组合角度工具 `mandel-ray-angles`、用 FLTK 编写的轨迹查看器
+`mandel-ray-view`，以及基于 GMP 的任意精度二进制小数/拼接工具 `binfrac`。
 
 ## 构建
 
@@ -13,10 +13,10 @@ cmake -S . -B build
 cmake --build build
 ```
 
-`mandel-ray-mpfr`、`mandel-ray-landpoint` 和 `binfrac` 需要 MPFR 和 GMP 的开发文件
-（例如 Debian/Ubuntu 上的 `libmpfr-dev`、`libgmp-dev`；后者也提供 GMP 的 C++ 绑定
-`gmpxx.h` 和 `libgmpxx`）。CMake 找不到 `mpfr.h`、`gmp.h`、`gmpxx.h`、`libmpfr`、
-`libgmp` 或 `libgmpxx` 时会报错。
+`mandel-ray-angles` 需要 GMP 和 GMP 的 C++ 绑定（`gmp.h`、`gmpxx.h`、`libgmp`、
+`libgmpxx`）；`mandel-ray-mpfr`、`mandel-ray-landpoint` 和 `binfrac` 还需要 MPFR
+（例如 Debian/Ubuntu 上的 `libmpfr-dev`、`libgmp-dev`）。CMake 找不到 `mpfr.h`、
+`gmp.h`、`gmpxx.h`、`libmpfr`、`libgmp` 或 `libgmpxx` 时会报错。
 
 `mandel-ray-view` 需要 FLTK 1.3 和 X11 开发文件（例如 Debian/Ubuntu 上的
 `libfltk1.3-dev libx11-dev libxext-dev libxft-dev libxinerama-dev libxcursor-dev
@@ -36,6 +36,7 @@ MPFR 和 GMP，因此也需要上文列出的 MPFR/GMP 开发文件。
 g++ -std=c++17 -O2 -Wall -Wextra src/mandel_ray.cpp -o mandel-ray
 g++ -std=c++17 -O2 -Wall -Wextra src/mandel_ray_mpfr.cpp -o mandel-ray-mpfr -lmpfr -lgmp
 g++ -std=c++17 -O2 -Wall -Wextra src/mandel_ray_landpoint.cpp -o mandel-ray-landpoint -lmpfr -lgmp
+g++ -std=c++17 -O2 -Wall -Wextra src/mandel_ray_angles.cpp -o mandel-ray-angles -lgmpxx -lgmp
 g++ -std=c++17 -O2 -Wall -Wextra src/binfrac.cpp -o binfrac -lgmpxx -lgmp
 ```
 
@@ -235,6 +236,51 @@ MPFR 任意精度写出 `<p>_<q>_landpoin.csv`。每个输入轨迹文件与一�
 正确的精确轨道，程序会在标准错误输出报告该文件并跳过它；此时可以用更深的轨迹重试。
 如果同一输出目录内多个输入轨迹对应相同角度，输出文件名会冲突；先处理的文件会成功，
 后续冲突文件会被报告并跳过。
+
+## 同一落点的所有外射线角度（mandel-ray-angles）
+
+`mandel-ray-angles` 完全使用组合信息计算：输入一个精确有理外角度 `p/q`，输出所有与它
+落在 Mandelbrot 集边界同一点的参数射线角度，按从小到大每行一个（角度按模 1 记，范围
+`[0,1)`）。它不做数值射线追踪，也不依赖浮点误差。
+
+```sh
+./build/mandel-ray-angles p/q
+```
+
+示例：
+
+```text
+$ ./build/mandel-ray-angles 9/56
+9/56
+11/56
+15/56
+$ ./build/mandel-ray-angles 25/56
+25/56
+31/56
+$ ./build/mandel-ray-angles 1/3
+1/3
+2/3
+```
+
+计算依据：
+
+- 约分后分母为奇数时，角度在倍增映射下是周期角，参数射线落在抛物参数（即双曲分量的
+  根）上。除 `c = 1/4` 外，每个抛物参数恰有两条参数射线；`c = 1/4` 只有一条几何射线，
+  对应角度 `0 = 1`。输入周期角时，程序用 partner-angle 算法计算另一条特征射线。
+  例如 `1/3` 与 `2/3` 落在同一个抛物参数，`3/31` 与 `4/31` 也落在同一个抛物参数。
+- 约分后分母为偶数时，角度是严格预周期角，参数射线落在 Misiurewicz 点。设该角度的
+  预周期为 `l`、周期为 `n`，其 kneading 序列的预周期也是 `l`，最终周期为 `k | n`。
+  若 `n/k > 1`，该 Misiurewicz 点共有 `n/k` 条射线，它们对应 `D^l(theta)` 的周期
+  轨道中指标模 `k` 为 `0` 的那一组；若 `n/k = 1`，程序再检查周期轨道各角度的
+  partner 是否形成包含输入角度的 primitive orbit portrait，从而区分单射线和双射线
+  情形。确定 `D^l(theta)` 处的全部射线后，沿临界轨道逐层取原像，并在每一步选择
+  包含已知轨道角度 `D^i(theta)` 的那一侧，直到回到临界值。
+- 输出是原像集合，因此同一落点的所有角度都按同一组合规则得到，不要求预先知道落点的
+  坐标；这也解释了为什么只知道一个角度就能恢复其余角度。
+
+组合上限与 `mandel-ray-landpoint` 同量级：周期不超过 `1024`，且
+`预周期 + 1 + 周期 <= 100000`。输入既可以是 `p/q`，也可以是不带分母的整数。
+`0` 和 `1` 表示同一个角度；`c = 1/4` 只输出 `0/1`，不重复输出 `1/1`。
 
 ## 轨迹查看器
 

@@ -68,6 +68,20 @@ else()
     target_compile_options(mandel-ray-landpoint PRIVATE -Wall -Wextra -O2)
 endif()
 
+add_executable(mandel-ray-angles src/mandel_ray_angles.cpp)
+target_compile_features(mandel-ray-angles PRIVATE cxx_std_17)
+target_include_directories(mandel-ray-angles PRIVATE
+    ${GMP_INCLUDE_DIR})
+target_link_libraries(mandel-ray-angles PRIVATE
+    ${GMPXX_LIBRARY}
+    ${GMP_LIBRARY})
+
+if(MSVC)
+    target_compile_options(mandel-ray-angles PRIVATE /W4 /O2)
+else()
+    target_compile_options(mandel-ray-angles PRIVATE -Wall -Wextra -O2)
+endif()
+
 option(MANDEL_RAY_BUILD_VIEWER "Build the FLTK trajectory viewer" ON)
 option(MANDEL_RAY_ENABLE_CUDA
     "Build mandel-ray-view with CUDA acceleration when a toolkit is found" ON)
