@@ -1,7 +1,9 @@
 # mandel-ray
 
 用 `doc/mandel-exray.pdf` 中的 Newton 迭代算法计算 Mandelbrot 集外射线上的点，并在原算法
-结果的基础上用论文 Exercise 1 的方法进一步修正精度，输出 CSV。
+结果的基础上用论文 Exercise 1 的方法进一步修正精度，输出 CSV。仓库同时提供 `double`
+版本 `mandel-ray`、MPFR 任意精度版本 `mandel-ray-mpfr`，以及用 FLTK 编写的轨迹查看器
+`mandel-ray-view`。
 
 ## 构建
 
@@ -10,10 +12,22 @@ cmake -S . -B build
 cmake --build build
 ```
 
+`mandel-ray-mpfr` 需要 MPFR 和 GMP 的开发文件（例如 Debian/Ubuntu 上的
+`libmpfr-dev`、`libgmp-dev`）。CMake 找不到 `mpfr.h`、`gmp.h`、`libmpfr` 或
+`libgmp` 时会报错。
+
+`mandel-ray-view` 需要 FLTK 1.3 和 X11 开发文件（例如 Debian/Ubuntu 上的
+`libfltk1.3-dev libx11-dev libxext-dev libxft-dev libxinerama-dev libxcursor-dev
+libxrender-dev libxfixes-dev libfontconfig1-dev`）。CMake 找不到 FLTK 时会跳过查看器
+并继续构建两个射线工具；可以用 `-DFLTK_ROOT=<prefix>` 或 `FLTK_ROOT` 环境变量指定
+FLTK 前缀，也可以用 `-DMANDEL_RAY_BUILD_VIEWER=OFF` 显式关闭查看器。查看器同样链接
+MPFR 和 GMP，因此也需要上文列出的 MPFR/GMP 开发文件。
+
 也可以直接编译：
 
 ```sh
 g++ -std=c++17 -O2 -Wall -Wextra src/mandel_ray.cpp -o mandel-ray
+g++ -std=c++17 -O2 -Wall -Wextra src/mandel_ray_mpfr.cpp -o mandel-ray-mpfr -lmpfr -lgmp
 ```
 
 ## 用法
@@ -54,6 +68,95 @@ g++ -std=c++17 -O2 -Wall -Wextra src/mandel_ray.cpp -o mandel-ray
 ./1_3.csv
 ```
 
+## MPFR 任意精度版本
+
+可执行文件名为 `mandel-ray-mpfr`，使用 MPFR 完成全部实数运算，使用 GMP 整数完成角度的
+归一化和精确相位计算。命令行接口与 `mandel-ray` 基本一致：
+
+```sh
+./build/mandel-ray-mpfr [选项] p/q
+```
+
+除 `-R`、`-D`、`-S`、`-L`、`-t`、`-o`、`--refine`、`--no-refine` 外，新增：
+
+| 选项 | 含义 | 默认值 |
+| --- | --- | --- |
+| `-P, --precision BITS` | MPFR 尾数精度（二进制位） | `256` |
+
+- `p` 和 `q` 可以是任意大的十进制整数，例如分子或分母超过 64 位也可以。角度仍按模 1
+  归一化并约分，CSV 文件名仍为约分后的 `p_q.csv`。
+- `-t` 的默认值随精度变化：未显式指定时为 `2^-(P-16)`，即保留 16 个保护位。
+- CSV 中的实数按约 `ceil(P * log10(2)) + 2` 个有效十进制数字输出，使用科学计数法或
+  普通十进制表示。精度越高，输出字符串越长。
+- 其余几何量、Newton 迭代和 Exercise 1 修正都在 MPFR 中完成；相位 `2^k * p/q` 用
+  GMP 整数精确计算，不会累积三角函数或浮点相位误差。
+- 默认输出目录也是 `.`，因此如果同时保留了 double 版的结果，请用 `-o` 指定不同目录，
+  避免同名 CSV 互相覆盖。
+
+示例：
+
+```sh
+./build/mandel-ray-mpfr 1/3
+./build/mandel-ray-mpfr -P 512 -D 100 -o out-mpfr 1/2
+./build/mandel-ray-mpfr -P 256 --no-refine 1/3
+./build/mandel-ray-mpfr -P 128 -t 1e-30 -o out-mpfr 1/4
+```
+
+MPFR 版可以继续计算双精度版在较大深度下因舍入而无法计算的射线，但并不意味着完全
+没有限制：若要稳定计算到深度 `D`，MPFR 精度通常应明显大于 `D` 加所需的有效精度位数。
+例如默认的 256 位精度可以计算 `1/2` 射线到 `D = 100`，但这不是理论保证；可以通过
+`-P` 提高精度。精度提高后运行时间和内存占用也会增加。
+
+## 轨迹查看器
+
+`mandel-ray-view` 是可选的 FLTK 图形程序：
+
+```sh
+./build/mandel-ray-view [--] <csv-file-or-directory> [...]
+```
+
+每个参数可以是 CSV 文件或目录。目录只扫描直接子级中的 `*.csv` 文件（不递归），并按
+路径排序；每个 CSV 当作一条轨迹。CSV 表头需含 `re`、`im` 两列，或备用 `x`、`y`
+两列；列名大小写不敏感，支持 BOM、引号字段和 CRLF。缺少文件、无法解析的文件或不合法
+的行会在标准错误输出警告并被跳过；如果没有任何有效轨迹，程序以非零状态退出。
+
+```sh
+./build/mandel-ray-view 1_3.csv
+./build/mandel-ray-view output
+./build/mandel-ray-view 1_2.csv output/1_3.csv
+```
+
+![轨迹查看器示例](doc/mandel-ray-view.png)
+
+按 `C` 后的相对坐标视图（左上角显示所选终点坐标）：
+
+![按 C 后的相对坐标视图](doc/mandel-ray-view-origin.png)
+
+启动时视图覆盖实轴和虚轴上的 `[-3, 3]` 范围，坐标轴等比例显示；窗口较宽时实轴方向会
+多显示一些范围。操作：
+
+| 操作 | 作用 |
+| --- | --- |
+| 鼠标左键拖动 | 平移视图 |
+| 鼠标滚轮 | 以光标位置为中心缩放 |
+| 方向键 | 平移视图 |
+| `C` | 以离当前视图中心最近的轨迹终点为新原点 |
+| `R`、`Home` 或左键双击 | 适配全部轨迹 |
+| `L` | 显示/隐藏图例 |
+| `+` / `-` | 以视图中心缩放 |
+| `Q` / `Esc` | 退出 |
+
+窗口中以方块标出每条轨迹的起点、圆点标出终点；右上角图例显示文件名和颜色，底部状态栏
+显示当前光标位置的世界坐标。按 `C` 后，程序选择终点离当前视图中心最近的那条轨迹，
+把它的终点作为原点：先按原始十进制文本用 MPFR 计算每个点的 `坐标 - 新原点`，再把结果
+转为 `double` 用于显示；视图中心移到新原点，坐标轴和状态栏坐标随之变为相对坐标，左上角
+面板显示所选终点的完整精度坐标和轨迹文件名。未按 `C` 时，查看器内部仍用 `double` 保存
+和绘制坐标，因此读取 MPFR CSV 时会把其中的长小数舍入到 `double` 精度用于显示。
+
+当前视图内可见的轨迹点少于 5 个时，程序会给可见的轨迹点加上小圆点标记（起点和终点
+本来就以方块和圆点标出），并在绘图区底部提示 `No more detail available`。标记和提示
+会在缩放、平移或按 `C` 后自动更新。
+
 ## 输出
 
 - 文件名由约分后的角度生成：`p/q` 写成 `p_q.csv`，例如 `1/3` → `1_3.csv`。
@@ -67,13 +170,13 @@ g++ -std=c++17 -O2 -Wall -Wextra src/mandel_ray.cpp -o mandel-ray
   `k` 是层级，`j` 是层内序号，`r` 是径向参数；`re`、`im` 是参数 `c` 的实部和虚部；
   `newton_iterations` 是原始 Newton 求解的迭代次数；`refine_iterations` 是 Exercise 1
   精度修正的迭代次数；`refined` 为 `1` 表示该点成功执行了精度修正，为 `0` 表示该点
-  输出的是原始 Newton 结果（使用了 `--no-refine`，或修正因双精度限制被跳过）。
+  输出的是原始 Newton 结果（使用了 `--no-refine`，或修正因当前精度限制被跳过）。
   `residual` 是实际采用的方法在最终点处的残差：`refined=1` 时为
   `|q_c^k(c) + c/(2q_c^k(c)) - t|`，`refined=0` 时为 `|q_c^k(c) - t|`。
 
   `residual` 只作为诊断信息：两种 Newton 迭代的收敛判据使用的都是步长。当 `k` 较大且
-  `(q_c^k)'(c)` 很大时，参数 `c` 已经达到 `double` 精度极限后，残差仍可能因误差放大
-  而变得很大；这不表示参数点没有收敛。
+  `(q_c^k)'(c)` 很大时，参数 `c` 已经达到当前版本的浮点精度极限后，残差仍可能因
+  误差放大而变得很大；这不表示参数点没有收敛。
 
 每次计算先写入临时文件 `p_q.csv.tmp`，全部成功后再重命名为最终文件；出错时不会留下
 半成品 CSV。
@@ -116,7 +219,8 @@ C_{i+1} = C_i^2 + c
 `C_0 = c, D_0 = 1`，与论文的数学定义一致。
 
 角度使用精确的整数运算计算 `2^k theta mod 1`，避免大 `k` 时的相位累积误差。
-其余几何量、Newton 迭代和输出均使用 C++ 的 `double`。
+`mandel-ray` 的其余几何量、Newton 迭代和输出使用 C++ 的 `double`；
+`mandel-ray-mpfr` 则使用 MPFR（角度相位使用 GMP 整数）。
 
 ### Exercise 1 精度修正
 
@@ -139,8 +243,9 @@ N_ref(c) = c - (2 C^3 - 2 t_m C^2 + c C) / (2 C^2 D + C - c D).
 `O(1/C^3)`（`C` 较大时精度更高）。`C_k` 和 `D_k` 仍由上面的 `C_0=c, D_0=1` 递推计算。
 
 精度修正默认开启；使用 `--no-refine` 可以跳过它，以便和原始结果比较。在 `k` 极大、
-`double` 已经无法表示所需参数偏移时，修正可能无法继续计算；此时程序在标准错误输出
-一条警告，并改用该点的原始 Newton 结果继续，CSV 中对应行的 `refined=0`。
+当前精度已经无法表示所需参数偏移时，修正可能无法继续计算；此时程序在标准错误输出
+一条警告，并改用该点的原始 Newton 结果继续，CSV 中对应行的 `refined=0`。double 版
+的警告前缀为 `mandel-ray:`，MPFR 版为 `mandel-ray-mpfr:`。
 
 ## 说明
 
@@ -151,9 +256,11 @@ N_ref(c) = c - (2 C^3 - 2 t_m C^2 + c C) / (2 C^2 D + C - c D).
   最内侧的 `r` 也会更大。
 - 对抛物线参数对应的射线（例如 `1/3` 射线落向 `-3/4`），参数 `c` 随深度的收敛
   可能很慢，这是算法和抛物分支的性质；增大 `D` 仍会逐步逼近落点。
-- 深度很大时 `R^(1/2^D)` 在 `double` 下会舍入为 `1`，这属于双精度表示的限制。
+- 深度很大时 `R^(1/2^D)` 在 `double` 下会舍入为 `1`，这属于双精度表示的限制；
+  MPFR 版可以继续分辨，直到所选精度和 `R` 的范围限制生效。
 - 对落点附近轨道排斥性很强的射线（例如 `1/2` 射线落向 `-2`），深度很大时
   `q_c^k(c)` 对 `c` 极其敏感，`double` 可能无法再表示所需的参数偏移。此时程序可能报告
   Newton 未收敛；精度修正也可能会被跳过并回退到原始结果。默认深度 `D = 20` 不受影响。
-  `residual` 列也会随误差放大而变大。
+  `residual` 列也会随误差放大而变大。MPFR 版在更高精度下可以继续推进深度，但当
+  `D` 接近所用二进制的精度位数时，同样会遇到表示极限。
 - 内置点数上限为 `D * S <= 10,000,000`。

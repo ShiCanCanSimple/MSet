@@ -1,0 +1,1702 @@
+#include <FL/Fl.H>
+#include <FL/Fl_Double_Window.H>
+#include <FL/Fl_Widget.H>
+#include <FL/fl_draw.H>
+
+#include <mpfr.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+constexpr int kTitleBarHeight = 52;
+constexpr double kMinScale = 1e-300;
+constexpr double kMaxScale = 1e300;
+constexpr double kZoomFactor = 1.2;
+constexpr double kInitialHalfExtent = 3.0;
+constexpr std::size_t kDetailPointLimit = 5;
+
+struct Point {
+    double x = 0.0;
+    double y = 0.0;
+    std::string x_text;
+    std::string y_text;
+};
+
+struct Trajectory {
+    std::string name;
+    std::vector<Point> points;
+};
+
+struct LoadReport {
+    std::vector<Trajectory> trajectories;
+    std::vector<std::string> warnings;
+};
+
+struct Rect {
+    int x = 0;
+    int y = 0;
+    int w = 0;
+    int h = 0;
+
+    bool contains(int px, int py) const {
+        return px >= x && px < x + w && py >= y && py < y + h;
+    }
+};
+
+struct View {
+    double center_x = 0.0;
+    double center_y = 0.0;
+    double scale = 1.0;
+};
+
+struct Ticks {
+    double first = 0.0;
+    double step = 1.0;
+    int count = 0;
+};
+
+class BigFloat {
+public:
+    explicit BigFloat(mpfr_prec_t precision) {
+        mpfr_init2(value_, precision);
+    }
+
+    ~BigFloat() {
+        mpfr_clear(value_);
+    }
+
+    BigFloat(const BigFloat&) = delete;
+    BigFloat& operator=(const BigFloat&) = delete;
+
+    mpfr_ptr get() {
+        return value_;
+    }
+
+    mpfr_srcptr get() const {
+        return value_;
+    }
+
+private:
+    mpfr_t value_;
+};
+
+Fl_Color window_background() {
+    static const Fl_Color color = fl_rgb_color(15, 18, 26);
+    return color;
+}
+
+Fl_Color title_background() {
+    static const Fl_Color color = fl_rgb_color(24, 30, 43);
+    return color;
+}
+
+Fl_Color plot_background() {
+    static const Fl_Color color = fl_rgb_color(21, 26, 37);
+    return color;
+}
+
+Fl_Color legend_background() {
+    static const Fl_Color color = fl_rgb_color(27, 34, 49);
+    return color;
+}
+
+Fl_Color info_background() {
+    static const Fl_Color color = fl_rgb_color(30, 39, 56);
+    return color;
+}
+
+Fl_Color border_color() {
+    static const Fl_Color color = fl_rgb_color(58, 67, 88);
+    return color;
+}
+
+Fl_Color grid_color() {
+    static const Fl_Color color = fl_rgb_color(36, 44, 62);
+    return color;
+}
+
+Fl_Color axis_color() {
+    static const Fl_Color color = fl_rgb_color(79, 90, 114);
+    return color;
+}
+
+Fl_Color text_color() {
+    static const Fl_Color color = fl_rgb_color(232, 236, 244);
+    return color;
+}
+
+Fl_Color muted_text_color() {
+    static const Fl_Color color = fl_rgb_color(155, 165, 185);
+    return color;
+}
+
+Fl_Color trajectory_color(std::size_t index) {
+    static const unsigned char palette[][3] = {
+        {102, 194, 255}, {255, 183, 77},  {126, 224, 138}, {255, 120, 120},
+        {189, 147, 249}, {255, 220, 100}, {94, 227, 220},  {255, 145, 200},
+        {173, 210, 120}, {200, 200, 255}, {255, 160, 100}, {120, 200, 180},
+    };
+    const std::size_t count = sizeof(palette) / sizeof(palette[0]);
+    const unsigned char* color = palette[index % count];
+    return fl_rgb_color(color[0], color[1], color[2]);
+}
+
+std::string trim(const std::string& text) {
+    const std::size_t first = text.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) {
+        return {};
+    }
+    const std::size_t last = text.find_last_not_of(" \t\r\n");
+    return text.substr(first, last - first + 1);
+}
+
+std::string lower_ascii(std::string text) {
+    for (char& ch : text) {
+        if (ch >= 'A' && ch <= 'Z') {
+            ch = static_cast<char>(ch - 'A' + 'a');
+        }
+    }
+    return text;
+}
+
+std::vector<std::string> split_csv_line(const std::string& line) {
+    std::vector<std::string> fields;
+    std::string field;
+    bool quoted = false;
+    for (std::size_t i = 0; i < line.size(); ++i) {
+        const char ch = line[i];
+        if (quoted) {
+            if (ch == '"') {
+                if (i + 1 < line.size() && line[i + 1] == '"') {
+                    field.push_back('"');
+                    ++i;
+                } else {
+                    quoted = false;
+                }
+            } else {
+                field.push_back(ch);
+            }
+        } else if (ch == '"') {
+            quoted = true;
+        } else if (ch == ',') {
+            fields.push_back(field);
+            field.clear();
+        } else {
+            field.push_back(ch);
+        }
+    }
+    fields.push_back(field);
+    return fields;
+}
+
+bool is_digit(char ch) {
+    return ch >= '0' && ch <= '9';
+}
+
+bool parse_real(const std::string& raw, double& value, std::string& text) {
+    text = trim(raw);
+    if (text.empty()) {
+        return false;
+    }
+
+    std::size_t index = 0;
+    if (text[index] == '+' || text[index] == '-') {
+        ++index;
+    }
+    std::size_t mantissa_digits = 0;
+    while (index < text.size() && is_digit(text[index])) {
+        ++index;
+        ++mantissa_digits;
+    }
+    if (index < text.size() && text[index] == '.') {
+        ++index;
+        while (index < text.size() && is_digit(text[index])) {
+            ++index;
+            ++mantissa_digits;
+        }
+    }
+    if (mantissa_digits == 0) {
+        return false;
+    }
+    if (index < text.size() && (text[index] == 'e' || text[index] == 'E')) {
+        ++index;
+        if (index < text.size() && (text[index] == '+' || text[index] == '-')) {
+            ++index;
+        }
+        std::size_t exponent_digits = 0;
+        while (index < text.size() && is_digit(text[index])) {
+            ++index;
+            ++exponent_digits;
+        }
+        if (exponent_digits == 0) {
+            return false;
+        }
+    }
+    if (index != text.size()) {
+        return false;
+    }
+    if (text[0] == '+') {
+        text.erase(0, 1);
+    }
+
+    char* end = nullptr;
+    const double parsed = std::strtod(text.c_str(), &end);
+    if (end == text.c_str() || *end != '\0' || !std::isfinite(parsed)) {
+        return false;
+    }
+    value = parsed;
+    return true;
+}
+
+std::size_t mantissa_digit_count(const std::string& text) {
+    std::size_t digits = 0;
+    for (char ch : text) {
+        if (ch == 'e' || ch == 'E') {
+            break;
+        }
+        if (is_digit(ch)) {
+            ++digits;
+        }
+    }
+    return digits;
+}
+
+mpfr_prec_t precision_for_decimal_digits(std::size_t digits) {
+    constexpr long double kLog2Of10 = 3.32192809488736234787031942948939L;
+    long double bits = static_cast<long double>(digits) * kLog2Of10 + 32.0L;
+    if (bits < 64.0L) {
+        bits = 64.0L;
+    }
+    if (bits > 1000000.0L) {
+        bits = 1000000.0L;
+    }
+    return static_cast<mpfr_prec_t>(std::ceil(bits));
+}
+
+int find_column(const std::vector<std::string>& header,
+                const std::vector<std::string>& names) {
+    for (std::size_t i = 0; i < header.size(); ++i) {
+        const std::string field = lower_ascii(trim(header[i]));
+        for (const std::string& name : names) {
+            if (field == name) {
+                return static_cast<int>(i);
+            }
+        }
+    }
+    return -1;
+}
+
+bool load_csv_file(const std::filesystem::path& path, Trajectory& trajectory,
+                   std::string& error) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        error = "cannot open file";
+        return false;
+    }
+
+    trajectory = Trajectory{};
+    std::string line;
+    bool header_found = false;
+    int re_column = -1;
+    int im_column = -1;
+    std::size_t line_number = 0;
+
+    while (std::getline(input, line)) {
+        ++line_number;
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        if (line.find_first_not_of(" \t\r\n") == std::string::npos) {
+            continue;
+        }
+
+        std::vector<std::string> fields = split_csv_line(line);
+        if (!header_found) {
+            if (!fields.empty() && fields[0].size() >= 3 &&
+                static_cast<unsigned char>(fields[0][0]) == 0xEF &&
+                static_cast<unsigned char>(fields[0][1]) == 0xBB &&
+                static_cast<unsigned char>(fields[0][2]) == 0xBF) {
+                fields[0].erase(0, 3);
+            }
+            re_column = find_column(fields, {"re", "x"});
+            im_column = find_column(fields, {"im", "y"});
+            if (re_column < 0 || im_column < 0) {
+                error = "CSV header does not contain re/im (or x/y) columns";
+                return false;
+            }
+            header_found = true;
+            continue;
+        }
+
+        if (re_column >= static_cast<int>(fields.size()) ||
+            im_column >= static_cast<int>(fields.size())) {
+            error = "row " + std::to_string(line_number) + " has too few columns";
+            return false;
+        }
+
+        Point point;
+        if (!parse_real(fields[re_column], point.x, point.x_text) ||
+            !parse_real(fields[im_column], point.y, point.y_text)) {
+            error = "row " + std::to_string(line_number) +
+                    " has a non-finite or non-numeric coordinate";
+            return false;
+        }
+        trajectory.points.push_back(point);
+    }
+
+    if (!header_found) {
+        error = "empty CSV file";
+        return false;
+    }
+    if (trajectory.points.empty()) {
+        error = "CSV file contains no data rows";
+        return false;
+    }
+    trajectory.name = path.filename().string();
+    return true;
+}
+
+LoadReport load_inputs(const std::vector<std::filesystem::path>& inputs) {
+    LoadReport report;
+    std::vector<std::filesystem::path> files;
+
+    for (const std::filesystem::path& input : inputs) {
+        std::error_code ec;
+        const std::filesystem::file_status status =
+            std::filesystem::status(input, ec);
+        if (ec) {
+            report.warnings.push_back(input.string() + ": " + ec.message());
+            continue;
+        }
+        if (!std::filesystem::exists(status)) {
+            report.warnings.push_back(input.string() + ": path does not exist");
+            continue;
+        }
+
+        if (std::filesystem::is_directory(status)) {
+            std::error_code iter_ec;
+            std::filesystem::directory_iterator it(input, iter_ec);
+            if (iter_ec) {
+                report.warnings.push_back(input.string() + ": " +
+                                          iter_ec.message());
+                continue;
+            }
+
+            std::vector<std::filesystem::path> local;
+            const std::filesystem::directory_iterator end;
+            for (; it != end; it.increment(iter_ec)) {
+                if (iter_ec) {
+                    report.warnings.push_back(input.string() + ": " +
+                                              iter_ec.message());
+                    break;
+                }
+                std::error_code entry_ec;
+                if (!it->is_regular_file(entry_ec) || entry_ec) {
+                    continue;
+                }
+                if (lower_ascii(it->path().extension().string()) != ".csv") {
+                    continue;
+                }
+                local.push_back(it->path());
+            }
+            std::sort(local.begin(), local.end());
+            if (local.empty()) {
+                report.warnings.push_back(input.string() +
+                                          ": no CSV files in directory");
+            }
+            files.insert(files.end(), local.begin(), local.end());
+        } else if (std::filesystem::is_regular_file(status)) {
+            files.push_back(input);
+        } else {
+            report.warnings.push_back(input.string() +
+                                      ": not a regular file or directory");
+        }
+    }
+
+    for (const std::filesystem::path& file : files) {
+        Trajectory trajectory;
+        std::string error;
+        if (!load_csv_file(file, trajectory, error)) {
+            report.warnings.push_back(file.string() + ": " + error);
+            continue;
+        }
+        report.trajectories.push_back(std::move(trajectory));
+    }
+    return report;
+}
+
+double nice_step(double raw) {
+    if (!(raw > 0.0) || !std::isfinite(raw)) {
+        return 1.0;
+    }
+    const double exponent = std::floor(std::log10(raw));
+    const double base = std::pow(10.0, exponent);
+    const double fraction = raw / base;
+    if (fraction <= 1.0) {
+        return base;
+    }
+    if (fraction <= 2.0) {
+        return 2.0 * base;
+    }
+    if (fraction <= 5.0) {
+        return 5.0 * base;
+    }
+    return 10.0 * base;
+}
+
+Ticks make_ticks(double minimum, double maximum, double step) {
+    Ticks ticks;
+    ticks.step = step;
+    if (!(step > 0.0) || !std::isfinite(step) || !std::isfinite(minimum) ||
+        !std::isfinite(maximum) || !(minimum <= maximum)) {
+        return ticks;
+    }
+    const double first = std::ceil(minimum / step) * step;
+    if (!std::isfinite(first)) {
+        return ticks;
+    }
+    const double count = std::floor((maximum - first) / step) + 1.0;
+    if (!(count > 0.0) || !std::isfinite(count)) {
+        return ticks;
+    }
+    ticks.first = first;
+    ticks.count = static_cast<int>(std::min(count, 1024.0));
+    return ticks;
+}
+
+void format_tick_label(double value, double step, char* buffer,
+                       std::size_t size) {
+    if (std::fabs(value) < step * 1e-9) {
+        value = 0.0;
+    }
+    std::snprintf(buffer, size, "%.6g", value);
+}
+
+std::string truncate_text(const std::string& text, int max_width) {
+    if (max_width <= 0) {
+        return {};
+    }
+    int tw = 0;
+    int th = 0;
+    fl_measure(text.c_str(), tw, th, 0);
+    if (tw <= max_width) {
+        return text;
+    }
+
+    std::string candidate = text;
+    while (!candidate.empty()) {
+        const std::string trial = candidate + "...";
+        fl_measure(trial.c_str(), tw, th, 0);
+        if (tw <= max_width) {
+            return trial;
+        }
+        candidate.pop_back();
+    }
+    return "...";
+}
+
+bool clip_segment(double& x0, double& y0, double& x1, double& y1, double xmin,
+                  double ymin, double xmax, double ymax) {
+    const double dx = x1 - x0;
+    const double dy = y1 - y0;
+    double t0 = 0.0;
+    double t1 = 1.0;
+
+    auto clip_edge = [&](double p, double q) -> bool {
+        if (p == 0.0) {
+            return q >= 0.0;
+        }
+        const double r = q / p;
+        if (p < 0.0) {
+            if (r > t1) {
+                return false;
+            }
+            if (r > t0) {
+                t0 = r;
+            }
+        } else {
+            if (r < t0) {
+                return false;
+            }
+            if (r < t1) {
+                t1 = r;
+            }
+        }
+        return true;
+    };
+
+    if (!clip_edge(-dx, x0 - xmin) || !clip_edge(dx, xmax - x0) ||
+        !clip_edge(-dy, y0 - ymin) || !clip_edge(dy, ymax - y0)) {
+        return false;
+    }
+
+    const double nx0 = x0 + t0 * dx;
+    const double ny0 = y0 + t0 * dy;
+    const double nx1 = x0 + t1 * dx;
+    const double ny1 = y0 + t1 * dy;
+    x0 = nx0;
+    y0 = ny0;
+    x1 = nx1;
+    y1 = ny1;
+    return true;
+}
+
+class TrajectoryViewer : public Fl_Widget {
+public:
+    TrajectoryViewer(int x, int y, int w, int h,
+                     std::vector<Trajectory> trajectories)
+        : Fl_Widget(x, y, w, h),
+          trajectories_(std::move(trajectories)) {
+        box(FL_NO_BOX);
+        set_visible_focus();
+        std::size_t max_digits = 0;
+        for (const Trajectory& trajectory : trajectories_) {
+            total_points_ += trajectory.points.size();
+            for (const Point& point : trajectory.points) {
+                max_digits =
+                    std::max(max_digits, mantissa_digit_count(point.x_text));
+                max_digits =
+                    std::max(max_digits, mantissa_digit_count(point.y_text));
+            }
+        }
+        shift_precision_bits_ = precision_for_decimal_digits(max_digits);
+        reset_view();
+    }
+
+    int handle(int event) override {
+        switch (event) {
+        case FL_ENTER:
+            return 1;
+
+        case FL_LEAVE:
+            mouse_x_ = -1;
+            mouse_y_ = -1;
+            hover_valid_ = false;
+            redraw();
+            return 1;
+
+        case FL_MOVE:
+            remember_mouse(Fl::event_x(), Fl::event_y());
+            redraw();
+            return 1;
+
+        case FL_PUSH:
+            if (Fl::event_button() == FL_LEFT_MOUSE) {
+                const Rect plot = plot_rect();
+                const int px = Fl::event_x();
+                const int py = Fl::event_y();
+                if (!plot.contains(px, py)) {
+                    return 0;
+                }
+                remember_mouse(px, py);
+                take_focus();
+                if (Fl::event_clicks()) {
+                    fit_view();
+                    hover_valid_ = true;
+                    update_hover(px, py);
+                    redraw();
+                    return 1;
+                }
+                dragging_ = true;
+                last_x_ = px;
+                last_y_ = py;
+                redraw();
+                return 1;
+            }
+            return 0;
+
+        case FL_DRAG:
+            if (dragging_ && view_.scale > 0.0 && std::isfinite(view_.scale)) {
+                const int px = Fl::event_x();
+                const int py = Fl::event_y();
+                const int dx = px - last_x_;
+                const int dy = py - last_y_;
+                last_x_ = px;
+                last_y_ = py;
+
+                const View old_view = view_;
+                const double new_center_x =
+                    view_.center_x - static_cast<double>(dx) / view_.scale;
+                const double new_center_y =
+                    view_.center_y + static_cast<double>(dy) / view_.scale;
+                if (std::isfinite(new_center_x) &&
+                    std::isfinite(new_center_y)) {
+                    view_.center_x = new_center_x;
+                    view_.center_y = new_center_y;
+                } else {
+                    view_ = old_view;
+                }
+                remember_mouse(px, py);
+                redraw();
+                return 1;
+            }
+            return 0;
+
+        case FL_RELEASE:
+            if (Fl::event_button() == FL_LEFT_MOUSE && dragging_) {
+                dragging_ = false;
+                remember_mouse(Fl::event_x(), Fl::event_y());
+                redraw();
+                return 1;
+            }
+            return 0;
+
+        case FL_MOUSEWHEEL: {
+            const Rect plot = plot_rect();
+            const int px = Fl::event_x();
+            const int py = Fl::event_y();
+            if (!plot.contains(px, py)) {
+                return 0;
+            }
+            const int wheel = Fl::event_dy();
+            if (wheel != 0) {
+                zoom_at(px, py,
+                        std::pow(kZoomFactor, -static_cast<double>(wheel)));
+                remember_mouse(px, py);
+                redraw();
+            }
+            return 1;
+        }
+
+        case FL_KEYBOARD:
+            return handle_key(Fl::event_key());
+
+        case FL_FOCUS:
+        case FL_UNFOCUS:
+            return 1;
+
+        default:
+            return Fl_Widget::handle(event);
+        }
+    }
+
+    void draw() override {
+        const int width = w();
+        const int height = h();
+        fl_color(window_background());
+        fl_rectf(0, 0, width, height);
+        if (width <= 0 || height <= 0) {
+            return;
+        }
+
+        draw_title_bar();
+        const Rect plot = plot_rect();
+        if (plot.w <= 0 || plot.h <= 0) {
+            return;
+        }
+
+        fl_color(plot_background());
+        fl_rectf(plot.x, plot.y, plot.w, plot.h);
+        const std::size_t visible_points = count_visible_points(plot);
+        fl_push_clip(plot.x, plot.y, plot.w, plot.h);
+        draw_grid(plot);
+        draw_trajectories(plot, visible_points);
+        draw_origin_info(plot);
+        draw_legend(plot);
+        draw_detail_hint(plot, visible_points);
+        fl_pop_clip();
+
+        fl_color(border_color());
+        fl_rect(plot.x - 1, plot.y - 1, plot.w + 2, plot.h + 2);
+        draw_ticks(plot);
+        draw_status(plot);
+    }
+
+private:
+    Rect plot_rect() const {
+        return Rect{84, 64, std::max(0, w() - 102), std::max(0, h() - 106)};
+    }
+
+    void remember_mouse(int px, int py) {
+        mouse_x_ = px;
+        mouse_y_ = py;
+        update_hover(px, py);
+    }
+
+    void update_hover(int px, int py) {
+        const Rect plot = plot_rect();
+        if (mouse_x_ < 0 || mouse_y_ < 0 || !plot.contains(px, py) ||
+            !(view_.scale > 0.0) || !std::isfinite(view_.scale)) {
+            hover_valid_ = false;
+            return;
+        }
+        const double center_x = plot.x + plot.w * 0.5;
+        const double center_y = plot.y + plot.h * 0.5;
+        hover_x_ = view_.center_x + (px - center_x) / view_.scale;
+        hover_y_ = view_.center_y + (center_y - py) / view_.scale;
+        hover_valid_ = std::isfinite(hover_x_) && std::isfinite(hover_y_);
+    }
+
+    double screen_x(double world_x, const Rect& plot) const {
+        return plot.x + plot.w * 0.5 +
+               (world_x - view_.center_x) * view_.scale;
+    }
+
+    double screen_y(double world_y, const Rect& plot) const {
+        return plot.y + plot.h * 0.5 +
+               (view_.center_y - world_y) * view_.scale;
+    }
+
+    bool visible_world_rect(const Rect& plot, double& x0, double& x1,
+                            double& y0, double& y1) const {
+        if (!(view_.scale > 0.0) || !std::isfinite(view_.scale) ||
+            plot.w <= 0 || plot.h <= 0) {
+            return false;
+        }
+        const double half_width = plot.w * 0.5 / view_.scale;
+        const double half_height = plot.h * 0.5 / view_.scale;
+        x0 = view_.center_x - half_width;
+        x1 = view_.center_x + half_width;
+        y0 = view_.center_y - half_height;
+        y1 = view_.center_y + half_height;
+        return std::isfinite(x0) && std::isfinite(x1) &&
+               std::isfinite(y0) && std::isfinite(y1);
+    }
+
+    void reset_view() {
+        const Rect plot = plot_rect();
+        double scale = 1.0;
+        if (plot.w > 0 && plot.h > 0) {
+            scale = std::min(plot.w / (2.0 * kInitialHalfExtent),
+                             plot.h / (2.0 * kInitialHalfExtent));
+        }
+        view_ = View{0.0, 0.0, std::clamp(scale, kMinScale, kMaxScale)};
+        hover_valid_ = false;
+    }
+
+    void fit_view() {
+        bool any = false;
+        double min_x = 0.0;
+        double max_x = 0.0;
+        double min_y = 0.0;
+        double max_y = 0.0;
+
+        for (const Trajectory& trajectory : trajectories_) {
+            for (const Point& point : trajectory.points) {
+                if (!std::isfinite(point.x) || !std::isfinite(point.y)) {
+                    continue;
+                }
+                if (!any) {
+                    any = true;
+                    min_x = max_x = point.x;
+                    min_y = max_y = point.y;
+                } else {
+                    min_x = std::min(min_x, point.x);
+                    max_x = std::max(max_x, point.x);
+                    min_y = std::min(min_y, point.y);
+                    max_y = std::max(max_y, point.y);
+                }
+            }
+        }
+
+        if (!any) {
+            view_ = View{};
+            return;
+        }
+
+        const double span_x = max_x - min_x;
+        const double span_y = max_y - min_y;
+        if (!std::isfinite(span_x) || !std::isfinite(span_y)) {
+            view_ = View{0.0, 0.0, 1.0};
+            return;
+        }
+
+        const double max_span = std::max(span_x, span_y);
+        const double margin = max_span > 0.0 ? max_span * 0.08 : 1.0;
+        min_x -= margin;
+        max_x += margin;
+        min_y -= margin;
+        max_y += margin;
+
+        const double width = max_x - min_x;
+        const double height = max_y - min_y;
+        const Rect plot = plot_rect();
+        if (!(width > 0.0) || !(height > 0.0) ||
+            !std::isfinite(width) || !std::isfinite(height) ||
+            plot.w <= 0 || plot.h <= 0) {
+            view_ = View{0.0, 0.0, 1.0};
+            return;
+        }
+
+        const double center_x = min_x + width * 0.5;
+        const double center_y = min_y + height * 0.5;
+        double scale = std::min(plot.w / width, plot.h / height);
+        if (!(scale > 0.0) || !std::isfinite(scale)) {
+            scale = 1.0;
+        }
+        view_.center_x = center_x;
+        view_.center_y = center_y;
+        view_.scale = std::clamp(scale, kMinScale, kMaxScale);
+        hover_valid_ = false;
+    }
+
+    bool set_origin_to_nearest_endpoint() {
+        if (trajectories_.empty()) {
+            return false;
+        }
+
+        const mpfr_prec_t precision = shift_precision_bits_;
+        BigFloat current_origin_x(precision);
+        BigFloat current_origin_y(precision);
+        if (origin_set_) {
+            if (mpfr_set_str(current_origin_x.get(), origin_x_text_.c_str(), 10,
+                             MPFR_RNDN) != 0 ||
+                mpfr_set_str(current_origin_y.get(), origin_y_text_.c_str(), 10,
+                             MPFR_RNDN) != 0) {
+                return false;
+            }
+        } else {
+            mpfr_set_ui(current_origin_x.get(), 0, MPFR_RNDN);
+            mpfr_set_ui(current_origin_y.get(), 0, MPFR_RNDN);
+        }
+
+        BigFloat view_center_x(precision);
+        BigFloat view_center_y(precision);
+        mpfr_set_d(view_center_x.get(), view_.center_x, MPFR_RNDN);
+        mpfr_set_d(view_center_y.get(), view_.center_y, MPFR_RNDN);
+
+        BigFloat endpoint_x(precision);
+        BigFloat endpoint_y(precision);
+        BigFloat dx(precision);
+        BigFloat dy(precision);
+        BigFloat distance(precision);
+        BigFloat best_distance(precision);
+        bool found = false;
+        std::size_t best = 0;
+        for (std::size_t i = 0; i < trajectories_.size(); ++i) {
+            if (trajectories_[i].points.empty()) {
+                continue;
+            }
+            const Point& endpoint = trajectories_[i].points.back();
+            if (mpfr_set_str(endpoint_x.get(), endpoint.x_text.c_str(), 10,
+                             MPFR_RNDN) != 0 ||
+                mpfr_set_str(endpoint_y.get(), endpoint.y_text.c_str(), 10,
+                             MPFR_RNDN) != 0) {
+                continue;
+            }
+            mpfr_sub(dx.get(), endpoint_x.get(), current_origin_x.get(),
+                     MPFR_RNDN);
+            mpfr_sub(dx.get(), dx.get(), view_center_x.get(), MPFR_RNDN);
+            mpfr_sub(dy.get(), endpoint_y.get(), current_origin_y.get(),
+                     MPFR_RNDN);
+            mpfr_sub(dy.get(), dy.get(), view_center_y.get(), MPFR_RNDN);
+            mpfr_sqr(dx.get(), dx.get(), MPFR_RNDN);
+            mpfr_sqr(dy.get(), dy.get(), MPFR_RNDN);
+            mpfr_add(distance.get(), dx.get(), dy.get(), MPFR_RNDN);
+            if (!found || mpfr_cmp(distance.get(), best_distance.get()) < 0) {
+                found = true;
+                best = i;
+                mpfr_set(best_distance.get(), distance.get(), MPFR_RNDN);
+            }
+        }
+        if (!found) {
+            return false;
+        }
+
+        const Point& new_origin = trajectories_[best].points.back();
+        const std::string new_origin_x = new_origin.x_text;
+        const std::string new_origin_y = new_origin.y_text;
+        if (mpfr_set_str(current_origin_x.get(), new_origin_x.c_str(), 10,
+                         MPFR_RNDN) != 0 ||
+            mpfr_set_str(current_origin_y.get(), new_origin_y.c_str(), 10,
+                         MPFR_RNDN) != 0) {
+            return false;
+        }
+
+        std::vector<std::pair<double, double>> relative;
+        relative.reserve(total_points_);
+        for (const Trajectory& trajectory : trajectories_) {
+            for (const Point& point : trajectory.points) {
+                if (mpfr_set_str(endpoint_x.get(), point.x_text.c_str(), 10,
+                                 MPFR_RNDN) != 0 ||
+                    mpfr_set_str(endpoint_y.get(), point.y_text.c_str(), 10,
+                                 MPFR_RNDN) != 0) {
+                    return false;
+                }
+                mpfr_sub(dx.get(), endpoint_x.get(), current_origin_x.get(),
+                         MPFR_RNDN);
+                mpfr_sub(dy.get(), endpoint_y.get(), current_origin_y.get(),
+                         MPFR_RNDN);
+                const double relative_x = mpfr_get_d(dx.get(), MPFR_RNDN);
+                const double relative_y = mpfr_get_d(dy.get(), MPFR_RNDN);
+                if (!std::isfinite(relative_x) ||
+                    !std::isfinite(relative_y)) {
+                    return false;
+                }
+                relative.emplace_back(relative_x, relative_y);
+            }
+        }
+        if (relative.size() != total_points_) {
+            return false;
+        }
+
+        std::size_t index = 0;
+        for (Trajectory& trajectory : trajectories_) {
+            for (Point& point : trajectory.points) {
+                point.x = relative[index].first;
+                point.y = relative[index].second;
+                ++index;
+            }
+        }
+        origin_set_ = true;
+        origin_name_ = trajectories_[best].name;
+        origin_x_text_ = new_origin_x;
+        origin_y_text_ = new_origin_y;
+        view_.center_x = 0.0;
+        view_.center_y = 0.0;
+        hover_valid_ = false;
+        return true;
+    }
+
+    void zoom_at(int px, int py, double factor) {
+        if (!(factor > 0.0) || !std::isfinite(factor) ||
+            !(view_.scale > 0.0) || !std::isfinite(view_.scale)) {
+            return;
+        }
+
+        const Rect plot = plot_rect();
+        const double center_x = plot.x + plot.w * 0.5;
+        const double center_y = plot.y + plot.h * 0.5;
+        const double world_x =
+            view_.center_x + (px - center_x) / view_.scale;
+        const double world_y =
+            view_.center_y + (center_y - py) / view_.scale;
+
+        double new_scale = view_.scale * factor;
+        if (!std::isfinite(new_scale)) {
+            new_scale = factor > 1.0 ? kMaxScale : kMinScale;
+        }
+        new_scale = std::clamp(new_scale, kMinScale, kMaxScale);
+        if (!(new_scale > 0.0) || !std::isfinite(new_scale)) {
+            return;
+        }
+
+        const double new_center_x =
+            world_x - (px - center_x) / new_scale;
+        const double new_center_y =
+            world_y - (center_y - py) / new_scale;
+        if (!std::isfinite(new_center_x) || !std::isfinite(new_center_y)) {
+            return;
+        }
+        view_.center_x = new_center_x;
+        view_.center_y = new_center_y;
+        view_.scale = new_scale;
+    }
+
+    void pan_world(double dx, double dy) {
+        const double new_center_x = view_.center_x + dx;
+        const double new_center_y = view_.center_y + dy;
+        if (std::isfinite(new_center_x) && std::isfinite(new_center_y)) {
+            view_.center_x = new_center_x;
+            view_.center_y = new_center_y;
+        }
+    }
+
+    int handle_key(int key) {
+        const Rect plot = plot_rect();
+        switch (key) {
+        case 'f':
+        case 'F':
+        case 'r':
+        case 'R':
+        case FL_Home:
+            fit_view();
+            update_hover(mouse_x_, mouse_y_);
+            redraw();
+            return 1;
+
+        case 'c':
+        case 'C':
+            if (set_origin_to_nearest_endpoint()) {
+                update_hover(mouse_x_, mouse_y_);
+                redraw();
+            }
+            return 1;
+
+        case 'l':
+        case 'L':
+            show_legend_ = !show_legend_;
+            redraw();
+            return 1;
+
+        case 'q':
+        case 'Q':
+        case FL_Escape:
+            if (Fl_Window* parent = window()) {
+                parent->hide();
+            }
+            return 1;
+
+        case '+':
+        case '=':
+            if (plot.w > 0 && plot.h > 0) {
+                zoom_at(plot.x + plot.w / 2, plot.y + plot.h / 2,
+                        kZoomFactor);
+                update_hover(mouse_x_, mouse_y_);
+                redraw();
+            }
+            return 1;
+
+        case '-':
+        case '_':
+            if (plot.w > 0 && plot.h > 0) {
+                zoom_at(plot.x + plot.w / 2, plot.y + plot.h / 2,
+                        1.0 / kZoomFactor);
+                update_hover(mouse_x_, mouse_y_);
+                redraw();
+            }
+            return 1;
+
+        case FL_Left:
+            pan_world(-plot.w * 0.1 / view_.scale, 0.0);
+            update_hover(mouse_x_, mouse_y_);
+            redraw();
+            return 1;
+
+        case FL_Right:
+            pan_world(plot.w * 0.1 / view_.scale, 0.0);
+            update_hover(mouse_x_, mouse_y_);
+            redraw();
+            return 1;
+
+        case FL_Up:
+            pan_world(0.0, plot.h * 0.1 / view_.scale);
+            update_hover(mouse_x_, mouse_y_);
+            redraw();
+            return 1;
+
+        case FL_Down:
+            pan_world(0.0, -plot.h * 0.1 / view_.scale);
+            update_hover(mouse_x_, mouse_y_);
+            redraw();
+            return 1;
+
+        default:
+            return 0;
+        }
+    }
+
+    void draw_title_bar() const {
+        fl_color(title_background());
+        fl_rectf(0, 0, w(), kTitleBarHeight);
+        fl_color(border_color());
+        fl_line(0, kTitleBarHeight, w(), kTitleBarHeight);
+
+        fl_font(FL_HELVETICA_BOLD, 15);
+        fl_color(text_color());
+        const char* title = "Mandelbrot Ray Viewer";
+        int title_width = 0;
+        int title_height = 0;
+        fl_measure(title, title_width, title_height, 0);
+        fl_draw(title, 16, 24);
+
+        fl_font(FL_HELVETICA, 11);
+        fl_color(muted_text_color());
+        fl_draw("Drag: pan | Wheel: zoom | Arrows: pan | R: fit | C: origin | L: legend | Q: quit",
+                16, 43);
+
+        char info[128];
+        std::snprintf(info, sizeof(info), "%zu trajectories | %zu points",
+                      trajectories_.size(), total_points_);
+        int info_width = 0;
+        int info_height = 0;
+        fl_measure(info, info_width, info_height, 0);
+        if (16 + title_width + 20 + info_width <= w() - 16) {
+            fl_draw(info, w() - 16 - info_width, 24);
+        }
+    }
+
+    void draw_grid(const Rect& plot) const {
+        double x_min = 0.0;
+        double x_max = 0.0;
+        double y_min = 0.0;
+        double y_max = 0.0;
+        if (!visible_world_rect(plot, x_min, x_max, y_min, y_max)) {
+            return;
+        }
+
+        const double step = nice_step(90.0 / view_.scale);
+        const Ticks x_ticks = make_ticks(x_min, x_max, step);
+        const Ticks y_ticks = make_ticks(y_min, y_max, step);
+
+        fl_color(grid_color());
+        for (int i = 0; i < x_ticks.count; ++i) {
+            const double value = x_ticks.first + i * x_ticks.step;
+            const double sx = screen_x(value, plot);
+            if (!std::isfinite(sx)) {
+                continue;
+            }
+            const int px = static_cast<int>(std::lround(sx));
+            if (px < plot.x || px > plot.x + plot.w - 1) {
+                continue;
+            }
+            fl_line(px, plot.y, px, plot.y + plot.h - 1);
+        }
+        for (int i = 0; i < y_ticks.count; ++i) {
+            const double value = y_ticks.first + i * y_ticks.step;
+            const double sy = screen_y(value, plot);
+            if (!std::isfinite(sy)) {
+                continue;
+            }
+            const int py = static_cast<int>(std::lround(sy));
+            if (py < plot.y || py > plot.y + plot.h - 1) {
+                continue;
+            }
+            fl_line(plot.x, py, plot.x + plot.w - 1, py);
+        }
+
+        fl_color(axis_color());
+        if (x_min <= 0.0 && 0.0 <= x_max) {
+            const double sx = screen_x(0.0, plot);
+            if (std::isfinite(sx)) {
+                const int px = static_cast<int>(std::lround(sx));
+                if (px >= plot.x && px <= plot.x + plot.w - 1) {
+                    fl_line(px, plot.y, px, plot.y + plot.h - 1);
+                }
+            }
+        }
+        if (y_min <= 0.0 && 0.0 <= y_max) {
+            const double sy = screen_y(0.0, plot);
+            if (std::isfinite(sy)) {
+                const int py = static_cast<int>(std::lround(sy));
+                if (py >= plot.y && py <= plot.y + plot.h - 1) {
+                    fl_line(plot.x, py, plot.x + plot.w - 1, py);
+                }
+            }
+        }
+    }
+
+    bool point_on_screen(const Point& point, const Rect& plot, int& px,
+                         int& py) const {
+        if (!std::isfinite(point.x) || !std::isfinite(point.y)) {
+            return false;
+        }
+        const double sx = screen_x(point.x, plot);
+        const double sy = screen_y(point.y, plot);
+        if (!std::isfinite(sx) || !std::isfinite(sy)) {
+            return false;
+        }
+        px = static_cast<int>(std::lround(sx));
+        py = static_cast<int>(std::lround(sy));
+        return px >= plot.x && px <= plot.x + plot.w &&
+               py >= plot.y && py <= plot.y + plot.h;
+    }
+
+    bool visible_point(const Point& point, const Rect& plot, int& px,
+                       int& py) const {
+        return point_on_screen(point, plot, px, py) && plot.contains(px, py);
+    }
+
+    std::size_t count_visible_points(const Rect& plot) const {
+        std::size_t count = 0;
+        for (const Trajectory& trajectory : trajectories_) {
+            for (const Point& point : trajectory.points) {
+                int px = 0;
+                int py = 0;
+                if (visible_point(point, plot, px, py)) {
+                    ++count;
+                }
+            }
+        }
+        return count;
+    }
+
+    void draw_trajectories(const Rect& plot,
+                           std::size_t visible_points) const {
+        fl_line_style(FL_SOLID, 2);
+        for (std::size_t i = 0; i < trajectories_.size(); ++i) {
+            const std::vector<Point>& points = trajectories_[i].points;
+            if (points.size() < 2) {
+                continue;
+            }
+            fl_color(trajectory_color(i));
+
+            bool previous_valid = false;
+            double previous_x = 0.0;
+            double previous_y = 0.0;
+            for (const Point& point : points) {
+                double current_x = 0.0;
+                double current_y = 0.0;
+                bool current_valid = std::isfinite(point.x) &&
+                                     std::isfinite(point.y);
+                if (current_valid) {
+                    current_x = screen_x(point.x, plot);
+                    current_y = screen_y(point.y, plot);
+                    current_valid = std::isfinite(current_x) &&
+                                    std::isfinite(current_y);
+                }
+
+                if (previous_valid && current_valid) {
+                    double x0 = previous_x;
+                    double y0 = previous_y;
+                    double x1 = current_x;
+                    double y1 = current_y;
+                    if (clip_segment(x0, y0, x1, y1, plot.x, plot.y,
+                                     plot.x + plot.w - 1.0,
+                                     plot.y + plot.h - 1.0)) {
+                        fl_line(static_cast<int>(std::lround(x0)),
+                                static_cast<int>(std::lround(y0)),
+                                static_cast<int>(std::lround(x1)),
+                                static_cast<int>(std::lround(y1)));
+                    }
+                }
+                previous_valid = current_valid;
+                previous_x = current_x;
+                previous_y = current_y;
+            }
+        }
+        fl_line_style(0);
+
+        if (visible_points < kDetailPointLimit) {
+            for (std::size_t i = 0; i < trajectories_.size(); ++i) {
+                const std::vector<Point>& points = trajectories_[i].points;
+                fl_color(trajectory_color(i));
+                for (std::size_t j = 0; j < points.size(); ++j) {
+                    if (j == 0 || j + 1 == points.size()) {
+                        continue;
+                    }
+                    int px = 0;
+                    int py = 0;
+                    if (visible_point(points[j], plot, px, py)) {
+                        fl_pie(px - 3, py - 3, 7, 7, 0.0, 360.0);
+                    }
+                }
+            }
+        }
+
+        for (std::size_t i = 0; i < trajectories_.size(); ++i) {
+            const std::vector<Point>& points = trajectories_[i].points;
+            if (points.empty()) {
+                continue;
+            }
+            fl_color(trajectory_color(i));
+            int px = 0;
+            int py = 0;
+            if (points.size() == 1) {
+                if (point_on_screen(points.front(), plot, px, py)) {
+                    fl_pie(px - 3, py - 3, 7, 7, 0.0, 360.0);
+                }
+                continue;
+            }
+            if (point_on_screen(points.front(), plot, px, py)) {
+                fl_rectf(px - 2, py - 2, 5, 5);
+            }
+            if (point_on_screen(points.back(), plot, px, py)) {
+                fl_pie(px - 3, py - 3, 7, 7, 0.0, 360.0);
+            }
+        }
+    }
+
+    void draw_detail_hint(const Rect& plot,
+                          std::size_t visible_points) const {
+        if (visible_points >= kDetailPointLimit || trajectories_.empty()) {
+            return;
+        }
+
+        const char* message = "No more detail available";
+        fl_font(FL_HELVETICA, 11);
+        int text_width = 0;
+        int text_height = 0;
+        fl_measure(message, text_width, text_height, 0);
+
+        const int padding = 8;
+        const int line_height = std::max(16, text_height);
+        const int box_width = text_width + 2 * padding;
+        const int box_height = line_height + 2 * padding;
+        if (box_width > plot.w - 8 || box_height > plot.h - 8) {
+            return;
+        }
+
+        int box_x = plot.x + (plot.w - box_width) / 2;
+        const int box_y = plot.y + plot.h - box_height - 12;
+        box_x = std::clamp(box_x, plot.x + 4,
+                           plot.x + plot.w - box_width - 4);
+
+        fl_color(info_background());
+        fl_rectf(box_x, box_y, box_width, box_height);
+        fl_color(border_color());
+        fl_rect(box_x, box_y, box_width, box_height);
+        fl_color(text_color());
+        fl_draw(message, box_x + padding,
+                box_y + padding + line_height - 3);
+    }
+
+    std::vector<std::string> wrap_origin_value(const std::string& label,
+                                               const std::string& value,
+                                               int max_chars) const {
+        const int limit = std::max(16, max_chars);
+        std::vector<std::string> lines;
+        std::string current = label + " = ";
+        std::size_t position = 0;
+        while (position < value.size()) {
+            if (static_cast<int>(current.size()) >= limit) {
+                lines.push_back(current);
+                current = "    ";
+            }
+            const int available = limit - static_cast<int>(current.size());
+            const std::size_t take =
+                std::min(value.size() - position,
+                         static_cast<std::size_t>(available));
+            current.append(value, position, take);
+            position += take;
+            if (position < value.size()) {
+                lines.push_back(current);
+                current = "    ";
+            }
+        }
+        lines.push_back(current);
+        return lines;
+    }
+
+    void draw_origin_info(const Rect& plot) const {
+        if (!origin_set_) {
+            return;
+        }
+
+        const int padding = 8;
+        const int line_height = 15;
+        int panel_limit = std::max(160, plot.w - 240);
+        panel_limit = std::min(panel_limit, std::max(80, plot.w - 16));
+        const int max_text_width = panel_limit - 2 * padding;
+
+        fl_font(FL_HELVETICA, 11);
+        const double digit_width =
+            std::max(1.0, static_cast<double>(fl_width("0123456789")) / 10.0);
+        const int line_chars = std::max(
+            16, static_cast<int>(std::floor(max_text_width / digit_width)));
+
+        std::vector<std::string> lines;
+        lines.push_back(
+            truncate_text("Origin: endpoint of " + origin_name_, max_text_width));
+        const std::vector<std::string> re_lines =
+            wrap_origin_value("re", origin_x_text_, line_chars);
+        const std::vector<std::string> im_lines =
+            wrap_origin_value("im", origin_y_text_, line_chars);
+        lines.insert(lines.end(), re_lines.begin(), re_lines.end());
+        lines.insert(lines.end(), im_lines.begin(), im_lines.end());
+
+        const int max_rows =
+            std::max(1, (plot.h - 16 - 2 * padding) / line_height);
+        if (static_cast<int>(lines.size()) > max_rows) {
+            lines.resize(static_cast<std::size_t>(max_rows));
+            if (!lines.empty()) {
+                lines.back() = truncate_text(lines.back() + "...",
+                                             max_text_width);
+            }
+        }
+
+        int text_width = 0;
+        for (const std::string& line : lines) {
+            int tw = 0;
+            int th = 0;
+            fl_measure(line.c_str(), tw, th, 0);
+            text_width = std::max(text_width, tw);
+        }
+        const int box_width = std::min(text_width, max_text_width) + 2 * padding;
+        const int box_height =
+            2 * padding + static_cast<int>(lines.size()) * line_height;
+        int box_x = plot.x + 8;
+        int box_y = plot.y + 8;
+        if (box_x + box_width > plot.x + plot.w - 4) {
+            box_x = plot.x + plot.w - box_width - 4;
+        }
+        if (box_y + box_height > plot.y + plot.h - 4) {
+            box_y = plot.y + plot.h - box_height - 4;
+        }
+        box_x = std::max(box_x, plot.x);
+        box_y = std::max(box_y, plot.y);
+
+        fl_color(info_background());
+        fl_rectf(box_x, box_y, box_width, box_height);
+        fl_color(border_color());
+        fl_rect(box_x, box_y, box_width, box_height);
+
+        fl_color(text_color());
+        for (std::size_t i = 0; i < lines.size(); ++i) {
+            fl_draw(lines[i].c_str(), box_x + padding,
+                    box_y + padding +
+                        static_cast<int>(i + 1) * line_height - 3);
+        }
+    }
+
+    void draw_legend(const Rect& plot) const {
+        if (!show_legend_ || trajectories_.empty()) {
+            return;
+        }
+
+        const int line_height = 16;
+        const int padding = 8;
+        const int swatch = 10;
+        const int gap = 6;
+        const int max_text_width = 180;
+
+        const int max_rows =
+            std::max(1, (plot.h - 16 - 2 * padding) / line_height);
+        const int total = static_cast<int>(trajectories_.size());
+        int count = total;
+        bool truncated = false;
+        if (count > max_rows) {
+            if (max_rows > 1) {
+                count = max_rows - 1;
+                truncated = true;
+            } else {
+                count = 1;
+            }
+        }
+        if (count < 1) {
+            return;
+        }
+
+        fl_font(FL_HELVETICA, 11);
+        int text_width = 0;
+        for (int i = 0; i < count; ++i) {
+            int tw = 0;
+            int th = 0;
+            fl_measure(trajectories_[i].name.c_str(), tw, th, 0);
+            text_width = std::max(text_width, tw);
+        }
+
+        char more_text[64];
+        if (truncated) {
+            std::snprintf(more_text, sizeof(more_text), "+%d more",
+                          total - count);
+            int tw = 0;
+            int th = 0;
+            fl_measure(more_text, tw, th, 0);
+            text_width = std::max(text_width, tw);
+        }
+        text_width = std::min(text_width, max_text_width);
+
+        const int rows = count + (truncated ? 1 : 0);
+        const int box_width = 2 * padding + swatch + gap + text_width;
+        const int box_height = 2 * padding + rows * line_height;
+        int box_x = plot.x + plot.w - box_width - 8;
+        int box_y = plot.y + 8;
+        if (box_x < plot.x + 4) {
+            box_x = plot.x + 4;
+        }
+        if (box_y + box_height > plot.y + plot.h - 4) {
+            box_y = plot.y + plot.h - box_height - 4;
+        }
+        box_x = std::max(box_x, plot.x);
+        box_y = std::max(box_y, plot.y);
+
+        fl_color(legend_background());
+        fl_rectf(box_x, box_y, box_width, box_height);
+        fl_color(border_color());
+        fl_rect(box_x, box_y, box_width, box_height);
+
+        for (int i = 0; i < count; ++i) {
+            const int row_y = box_y + padding + i * line_height;
+            fl_color(trajectory_color(static_cast<std::size_t>(i)));
+            fl_rectf(box_x + padding, row_y + 3, swatch, swatch);
+            fl_color(text_color());
+            const std::string label =
+                truncate_text(trajectories_[i].name, text_width);
+            fl_draw(label.c_str(), box_x + padding + swatch + gap,
+                    row_y + line_height - 3);
+        }
+
+        if (truncated) {
+            fl_color(muted_text_color());
+            fl_draw(more_text, box_x + padding,
+                    box_y + padding + count * line_height + line_height - 3);
+        }
+    }
+
+    void draw_ticks(const Rect& plot) const {
+        double x_min = 0.0;
+        double x_max = 0.0;
+        double y_min = 0.0;
+        double y_max = 0.0;
+        if (!visible_world_rect(plot, x_min, x_max, y_min, y_max)) {
+            return;
+        }
+
+        const double step = nice_step(90.0 / view_.scale);
+        const Ticks x_ticks = make_ticks(x_min, x_max, step);
+        const Ticks y_ticks = make_ticks(y_min, y_max, step);
+        fl_font(FL_HELVETICA, 11);
+
+        char label[64];
+        for (int i = 0; i < x_ticks.count; ++i) {
+            const double value = x_ticks.first + i * x_ticks.step;
+            const double sx = screen_x(value, plot);
+            if (!std::isfinite(sx)) {
+                continue;
+            }
+            const int px = static_cast<int>(std::lround(sx));
+            if (px < plot.x || px > plot.x + plot.w - 1) {
+                continue;
+            }
+
+            fl_color(border_color());
+            fl_line(px, plot.y + plot.h, px, plot.y + plot.h + 4);
+
+            format_tick_label(value, step, label, sizeof(label));
+            int tw = 0;
+            int th = 0;
+            fl_measure(label, tw, th, 0);
+            if (px - tw / 2 < 0 || px + tw / 2 > w()) {
+                continue;
+            }
+            fl_color(muted_text_color());
+            fl_draw(label, px - tw / 2, plot.y + plot.h + 18);
+        }
+
+        for (int i = 0; i < y_ticks.count; ++i) {
+            const double value = y_ticks.first + i * y_ticks.step;
+            const double sy = screen_y(value, plot);
+            if (!std::isfinite(sy)) {
+                continue;
+            }
+            const int py = static_cast<int>(std::lround(sy));
+            if (py < plot.y || py > plot.y + plot.h - 1) {
+                continue;
+            }
+
+            fl_color(border_color());
+            fl_line(plot.x - 4, py, plot.x, py);
+
+            format_tick_label(value, step, label, sizeof(label));
+            int tw = 0;
+            int th = 0;
+            fl_measure(label, tw, th, 0);
+            const int text_x = plot.x - 8 - tw;
+            if (text_x < 2) {
+                continue;
+            }
+            fl_color(muted_text_color());
+            fl_draw(label, text_x, py + 4);
+        }
+    }
+
+    void draw_status(const Rect& plot) const {
+        fl_font(FL_HELVETICA, 11);
+        fl_color(muted_text_color());
+
+        char status[160];
+        const char* cursor_label = origin_set_ ? "Cursor (relative)" : "Cursor";
+        if (hover_valid_) {
+            std::snprintf(status, sizeof(status),
+                          "%s: re = %.10g, im = %.10g", cursor_label, hover_x_,
+                          hover_y_);
+        } else {
+            std::snprintf(status, sizeof(status),
+                          "%s: move over the plot to read coordinates",
+                          cursor_label);
+        }
+        fl_draw(status, plot.x, h() - 9);
+    }
+
+    std::vector<Trajectory> trajectories_;
+    std::size_t total_points_ = 0;
+    View view_;
+    bool show_legend_ = true;
+    bool dragging_ = false;
+    bool hover_valid_ = false;
+    int last_x_ = 0;
+    int last_y_ = 0;
+    int mouse_x_ = -1;
+    int mouse_y_ = -1;
+    double hover_x_ = 0.0;
+    double hover_y_ = 0.0;
+    bool origin_set_ = false;
+    std::string origin_name_;
+    std::string origin_x_text_;
+    std::string origin_y_text_;
+    mpfr_prec_t shift_precision_bits_ = 64;
+};
+
+void print_usage(std::ostream& output) {
+    output
+        << "Usage: mandel-ray-view [--] <csv-file-or-directory> [...]\n"
+        << "\n"
+        << "View Mandelbrot external-ray trajectories from CSV files.\n"
+        << "Directories are scanned for *.csv files (not recursive).\n"
+        << "\n"
+        << "Controls:\n"
+        << "  Left-drag             pan\n"
+        << "  Mouse wheel           zoom around the cursor\n"
+        << "  Arrow keys            pan\n"
+        << "  C                     set origin to the nearest trajectory endpoint\n"
+        << "  R, Home, double-click fit all trajectories\n"
+        << "  L                     toggle the legend\n"
+        << "  + / -                 zoom in / out\n"
+        << "  Q, Escape             quit\n"
+        << "\n"
+        << "Initial view covers -3 to 3 in both axes (equal aspect).\n"
+        << "CSV files must have re/im columns (x/y is also accepted).\n";
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    try {
+        std::vector<std::filesystem::path> inputs;
+        bool options_enabled = true;
+        for (int i = 1; i < argc; ++i) {
+            const std::string argument = argv[i];
+            if (options_enabled && argument == "--") {
+                options_enabled = false;
+                continue;
+            }
+            if (options_enabled && (argument == "-h" || argument == "--help")) {
+                print_usage(std::cout);
+                return 0;
+            }
+            if (options_enabled && argument.size() > 1 && argument[0] == '-') {
+                std::cerr << "mandel-ray-view: unknown option '" << argument
+                          << "'\n";
+                print_usage(std::cerr);
+                return 1;
+            }
+            inputs.emplace_back(argument);
+        }
+
+        if (inputs.empty()) {
+            print_usage(std::cerr);
+            return 1;
+        }
+
+        LoadReport report = load_inputs(inputs);
+        for (const std::string& warning : report.warnings) {
+            std::cerr << "mandel-ray-view: warning: " << warning << '\n';
+        }
+        if (report.trajectories.empty()) {
+            std::cerr << "mandel-ray-view: no valid CSV trajectories loaded\n";
+            return 1;
+        }
+
+        std::size_t total_points = 0;
+        for (const Trajectory& trajectory : report.trajectories) {
+            total_points += trajectory.points.size();
+        }
+        std::cerr << "mandel-ray-view: loaded " << report.trajectories.size()
+                  << " trajectories, " << total_points << " points\n";
+
+        Fl_Double_Window window(1100, 760, "Mandelbrot Ray Viewer");
+        TrajectoryViewer viewer(0, 0, window.w(), window.h(),
+                                std::move(report.trajectories));
+        window.resizable(viewer);
+        window.size_range(560, 420);
+        window.show();
+        viewer.take_focus();
+        return Fl::run();
+    } catch (const std::exception& error) {
+        std::cerr << "mandel-ray-view: " << error.what() << '\n';
+        return 1;
+    }
+}
