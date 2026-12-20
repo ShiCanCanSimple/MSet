@@ -6,6 +6,7 @@
 #include <mpfr.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -18,6 +19,8 @@
 #include <utility>
 #include <vector>
 
+#include "mandelbrot_render.h"
+
 namespace {
 
 constexpr int kTitleBarHeight = 52;
@@ -26,6 +29,10 @@ constexpr double kMaxScale = 1e300;
 constexpr double kZoomFactor = 1.2;
 constexpr double kInitialHalfExtent = 3.0;
 constexpr std::size_t kDetailPointLimit = 5;
+constexpr int kMandelbrotMinIterations = 256;
+constexpr int kMandelbrotMaxIterations = 4096;
+constexpr double kMandelbrotIterationScale = 100.0;
+constexpr double kMandelbrotIterationsPerZoom = 64.0;
 
 struct Point {
     double x = 0.0;
@@ -65,6 +72,20 @@ struct Ticks {
     double first = 0.0;
     double step = 1.0;
     int count = 0;
+};
+
+struct MandelbrotLayer {
+    bool valid = false;
+    int width = 0;
+    int height = 0;
+    std::vector<unsigned char> pixels;
+    double left = 0.0;
+    double right = 0.0;
+    double top = 0.0;
+    double bottom = 0.0;
+    int max_iterations = 0;
+    bool used_cuda = false;
+    double render_ms = 0.0;
 };
 
 class BigFloat {
@@ -476,6 +497,21 @@ Ticks make_ticks(double minimum, double maximum, double step) {
     return ticks;
 }
 
+int mandelbrot_iterations_for_scale(double scale) {
+    if (!(scale > 0.0) || !std::isfinite(scale)) {
+        return kMandelbrotMinIterations;
+    }
+    const double zoom = std::max(1.0, scale / kMandelbrotIterationScale);
+    const double iterations =
+        static_cast<double>(kMandelbrotMinIterations) +
+        kMandelbrotIterationsPerZoom * std::log2(zoom);
+    if (!std::isfinite(iterations)) {
+        return kMandelbrotMaxIterations;
+    }
+    return std::clamp(static_cast<int>(std::lround(iterations)),
+                      kMandelbrotMinIterations, kMandelbrotMaxIterations);
+}
+
 void format_tick_label(double value, double step, char* buffer,
                        std::size_t size) {
     if (std::fabs(value) < step * 1e-9) {
@@ -701,6 +737,12 @@ public:
         fl_rectf(plot.x, plot.y, plot.w, plot.h);
         const std::size_t visible_points = count_visible_points(plot);
         fl_push_clip(plot.x, plot.y, plot.w, plot.h);
+        if (show_mandelbrot_) {
+            if (!mandelbrot_.valid) {
+                recompute_mandelbrot();
+            }
+            draw_mandelbrot(plot);
+        }
         draw_grid(plot);
         draw_trajectories(plot, visible_points);
         draw_origin_info(plot);
@@ -763,6 +805,149 @@ private:
         y1 = view_.center_y + half_height;
         return std::isfinite(x0) && std::isfinite(x1) &&
                std::isfinite(y0) && std::isfinite(y1);
+    }
+
+    bool recompute_mandelbrot() {
+        const Rect plot = plot_rect();
+        double x_min = 0.0;
+        double x_max = 0.0;
+        double y_min = 0.0;
+        double y_max = 0.0;
+        if (!visible_world_rect(plot, x_min, x_max, y_min, y_max)) {
+            mandelbrot_.valid = false;
+            return false;
+        }
+
+        mandelbrot::RenderRequest request;
+        request.width = plot.w;
+        request.height = plot.h;
+        // Trajectory coordinates are relative to the selected endpoint after
+        // C, while the Mandelbrot set always lives in the original absolute
+        // coordinate system.  Recover those absolute coordinates before
+        // sampling the escape field.
+        request.left = x_min + origin_offset_x_;
+        request.top = y_max + origin_offset_y_;
+        request.pixel_width =
+            (x_max - x_min) / static_cast<double>(plot.w);
+        request.pixel_height =
+            (y_max - y_min) / static_cast<double>(plot.h);
+        request.max_iterations = mandelbrot_iterations_for_scale(view_.scale);
+
+        const auto started = std::chrono::steady_clock::now();
+        const mandelbrot::EscapeField field =
+            mandelbrot::compute_escape(request);
+        std::vector<unsigned char> pixels = mandelbrot::grayscale(field);
+        const auto finished = std::chrono::steady_clock::now();
+
+        if (pixels.size() !=
+            static_cast<std::size_t>(plot.w) *
+                static_cast<std::size_t>(plot.h)) {
+            mandelbrot_.valid = false;
+            return false;
+        }
+
+        mandelbrot_.valid = true;
+        mandelbrot_.width = plot.w;
+        mandelbrot_.height = plot.h;
+        mandelbrot_.pixels = std::move(pixels);
+        mandelbrot_.left = x_min;
+        mandelbrot_.right = x_max;
+        mandelbrot_.top = y_max;
+        mandelbrot_.bottom = y_min;
+        mandelbrot_.max_iterations = request.max_iterations;
+        mandelbrot_.used_cuda = field.used_cuda;
+        mandelbrot_.render_ms =
+            std::chrono::duration<double, std::milli>(finished - started)
+                .count();
+        return true;
+    }
+
+    void draw_mandelbrot(const Rect& plot) {
+        if (!mandelbrot_.valid || mandelbrot_.pixels.empty() ||
+            mandelbrot_.width <= 0 || mandelbrot_.height <= 0) {
+            return;
+        }
+
+        const double target_left = screen_x(mandelbrot_.left, plot);
+        const double target_right = screen_x(mandelbrot_.right, plot);
+        const double target_top = screen_y(mandelbrot_.top, plot);
+        const double target_bottom = screen_y(mandelbrot_.bottom, plot);
+        const double target_width = target_right - target_left;
+        const double target_height = target_bottom - target_top;
+        if (!std::isfinite(target_left) || !std::isfinite(target_top) ||
+            !std::isfinite(target_width) || !std::isfinite(target_height) ||
+            !(target_width > 0.0) || !(target_height > 0.0)) {
+            return;
+        }
+
+        // Find the screen pixels whose centers are covered by the cached
+        // image.  The image itself is sampled, never recomputed here, so zoom
+        // and pan only scale/translate it.
+        const double first_x =
+            std::max(static_cast<double>(plot.x),
+                     std::ceil(target_left - 0.5));
+        const double end_x =
+            std::min(static_cast<double>(plot.x + plot.w),
+                     std::ceil(target_left + target_width - 0.5));
+        const double first_y =
+            std::max(static_cast<double>(plot.y),
+                     std::ceil(target_top - 0.5));
+        const double end_y =
+            std::min(static_cast<double>(plot.y + plot.h),
+                     std::ceil(target_top + target_height - 0.5));
+        if (!(first_x < end_x) || !(first_y < end_y)) {
+            return;
+        }
+
+        const int x0 = static_cast<int>(first_x);
+        const int y0 = static_cast<int>(first_y);
+        const int width = static_cast<int>(end_x) - x0;
+        const int height = static_cast<int>(end_y) - y0;
+        if (width <= 0 || height <= 0) {
+            return;
+        }
+
+        scaled_gray_.resize(static_cast<std::size_t>(width) *
+                            static_cast<std::size_t>(height));
+        for (int row = 0; row < height; ++row) {
+            const int py = y0 + row;
+            const double v =
+                (static_cast<double>(py) + 0.5 - target_top) / target_height;
+            int source_y = -1;
+            if (v >= 0.0 && v < 1.0) {
+                source_y = std::clamp(
+                    static_cast<int>(v * mandelbrot_.height), 0,
+                    mandelbrot_.height - 1);
+            }
+            unsigned char* destination =
+                scaled_gray_.data() +
+                static_cast<std::size_t>(row) *
+                    static_cast<std::size_t>(width);
+            if (source_y < 0) {
+                std::fill(destination, destination + width, 0);
+                continue;
+            }
+            const unsigned char* source =
+                mandelbrot_.pixels.data() +
+                static_cast<std::size_t>(source_y) *
+                    static_cast<std::size_t>(mandelbrot_.width);
+            for (int column = 0; column < width; ++column) {
+                const int px = x0 + column;
+                const double u =
+                    (static_cast<double>(px) + 0.5 - target_left) /
+                    target_width;
+                if (u >= 0.0 && u < 1.0) {
+                    const int source_x = std::clamp(
+                        static_cast<int>(u * mandelbrot_.width), 0,
+                        mandelbrot_.width - 1);
+                    destination[column] = source[source_x];
+                } else {
+                    destination[column] = 0;
+                }
+            }
+        }
+
+        fl_draw_image(scaled_gray_.data(), x0, y0, width, height, 1, width);
     }
 
     void reset_view() {
@@ -954,6 +1139,8 @@ private:
         origin_name_ = trajectories_[best].name;
         origin_x_text_ = new_origin_x;
         origin_y_text_ = new_origin_y;
+        origin_offset_x_ = mpfr_get_d(current_origin_x.get(), MPFR_RNDN);
+        origin_offset_y_ = mpfr_get_d(current_origin_y.get(), MPFR_RNDN);
         view_.center_x = 0.0;
         view_.center_y = 0.0;
         hover_valid_ = false;
@@ -1020,9 +1207,25 @@ private:
         case 'c':
         case 'C':
             if (set_origin_to_nearest_endpoint()) {
+                // The coordinate frame changed, so an image computed in the
+                // old frame is no longer valid.  It will be rebuilt from the
+                // next view when the M-set layer is visible.
+                mandelbrot_.valid = false;
                 update_hover(mouse_x_, mouse_y_);
                 redraw();
             }
+            return 1;
+
+        case 'm':
+        case 'M':
+            show_mandelbrot_ = !show_mandelbrot_;
+            redraw();
+            return 1;
+
+        case FL_F + 5:
+            recompute_mandelbrot();
+            update_hover(mouse_x_, mouse_y_);
+            redraw();
             return 1;
 
         case 'l':
@@ -1104,7 +1307,7 @@ private:
 
         fl_font(FL_HELVETICA, 11);
         fl_color(muted_text_color());
-        fl_draw("Drag: pan | Wheel: zoom | Arrows: pan | R: fit | C: origin | L: legend | Q: quit",
+        fl_draw("Drag: pan | Wheel: zoom | R: fit | C: origin | F5: recompute M-set | M: M-set | Q: quit",
                 16, 43);
 
         char info[128];
@@ -1599,6 +1802,32 @@ private:
                           cursor_label);
         }
         fl_draw(status, plot.x, h() - 9);
+
+        std::string mandelbrot_status;
+        if (!show_mandelbrot_) {
+            mandelbrot_status = "M-set: hidden (M)";
+        } else if (mandelbrot_.valid) {
+            char buffer[128];
+            std::snprintf(buffer, sizeof(buffer),
+                          "M-set: %s | %d iterations | %.1f ms",
+                          mandelbrot_.used_cuda ? "CUDA" : "CPU",
+                          mandelbrot_.max_iterations,
+                          mandelbrot_.render_ms);
+            mandelbrot_status = buffer;
+        } else {
+            mandelbrot_status = "M-set: not computed (F5)";
+        }
+
+        int left_width = 0;
+        int left_height = 0;
+        fl_measure(status, left_width, left_height, 0);
+        int right_width = 0;
+        int right_height = 0;
+        fl_measure(mandelbrot_status.c_str(), right_width, right_height, 0);
+        if (plot.x + left_width + 16 + right_width <= plot.x + plot.w) {
+            fl_draw(mandelbrot_status.c_str(),
+                    plot.x + plot.w - right_width, h() - 9);
+        }
     }
 
     std::vector<Trajectory> trajectories_;
@@ -1617,7 +1846,12 @@ private:
     std::string origin_name_;
     std::string origin_x_text_;
     std::string origin_y_text_;
+    double origin_offset_x_ = 0.0;
+    double origin_offset_y_ = 0.0;
     mpfr_prec_t shift_precision_bits_ = 64;
+    bool show_mandelbrot_ = true;
+    MandelbrotLayer mandelbrot_;
+    std::vector<unsigned char> scaled_gray_;
 };
 
 void print_usage(std::ostream& output) {
@@ -1632,12 +1866,16 @@ void print_usage(std::ostream& output) {
         << "  Mouse wheel           zoom around the cursor\n"
         << "  Arrow keys            pan\n"
         << "  C                     set origin to the nearest trajectory endpoint\n"
+        << "  F5                    recompute the Mandelbrot-set image\n"
+        << "  M                     show/hide the Mandelbrot-set image\n"
         << "  R, Home, double-click fit all trajectories\n"
         << "  L                     toggle the legend\n"
         << "  + / -                 zoom in / out\n"
         << "  Q, Escape             quit\n"
         << "\n"
         << "Initial view covers -3 to 3 in both axes (equal aspect).\n"
+        << "The Mandelbrot set is drawn behind the trajectories with a\n"
+        << "grayscale escape-depth palette; wheel zoom only scales the image.\n"
         << "CSV files must have re/im columns (x/y is also accepted).\n";
 }
 
