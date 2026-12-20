@@ -122,6 +122,7 @@ if(MANDEL_RAY_BUILD_VIEWER)
         else()
             set(VIEWER_SOURCES
                 src/mandel_ray_view.cpp
+                src/mandel_ray_infer.cpp
                 src/mandelbrot_render.cpp)
             set(VIEWER_CUDA_ENABLED OFF)
 

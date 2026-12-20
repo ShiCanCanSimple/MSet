@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "mandelbrot_render.h"
+#include "mandel_ray_infer.h"
 
 namespace {
 
@@ -175,6 +176,16 @@ Fl_Color trajectory_color(std::size_t index) {
     const std::size_t count = sizeof(palette) / sizeof(palette[0]);
     const unsigned char* color = palette[index % count];
     return fl_rgb_color(color[0], color[1], color[2]);
+}
+
+Fl_Color inferred_ray_color() {
+    static const Fl_Color color = fl_rgb_color(255, 244, 176);
+    return color;
+}
+
+Fl_Color inferred_landing_color() {
+    static const Fl_Color color = fl_rgb_color(255, 92, 92);
+    return color;
 }
 
 std::string trim(const std::string& text) {
@@ -758,6 +769,10 @@ public:
         reset_view();
     }
 
+    void set_infer_options(const mandel_infer::InferOptions& options) {
+        infer_options_ = options;
+    }
+
     int handle(int event) override {
         switch (event) {
         case FL_ENTER:
@@ -892,8 +907,10 @@ public:
         }
         draw_grid(plot);
         draw_trajectories(plot, visible_points);
+        draw_inferred(plot);
         draw_origin_info(plot);
         draw_legend(plot);
+        draw_inferred_info(plot);
         draw_detail_hint(plot, visible_points);
         fl_pop_clip();
 
@@ -1365,15 +1382,95 @@ private:
         }
     }
 
+    void run_inference() {
+        const Rect plot = plot_rect();
+        double x_min = 0.0;
+        double x_max = 0.0;
+        double y_min = 0.0;
+        double y_max = 0.0;
+        if (!visible_world_rect(plot, x_min, x_max, y_min, y_max)) {
+            std::cout << "[infer] the current view has no valid world "
+                         "rectangle\n";
+            std::cout.flush();
+            return;
+        }
+
+        mandel_infer::InferOptions options = infer_options_;
+        options.re_min = x_min + origin_offset_x_;
+        options.re_max = x_max + origin_offset_x_;
+        options.im_min = y_min + origin_offset_y_;
+        options.im_max = y_max + origin_offset_y_;
+
+        char buffer[256];
+        std::snprintf(buffer, sizeof(buffer),
+                      "[infer] view re=[%.12g, %.12g], im=[%.12g, %.12g]\n",
+                      options.re_min, options.re_max, options.im_min,
+                      options.im_max);
+        std::cout << buffer;
+        std::cout << "[infer] searching external angles in the visible "
+                     "Böttcher-angle arc...\n";
+        std::cout.flush();
+
+        const mandel_infer::InferResult result =
+            mandel_infer::infer(options);
+
+        if (result.arc.valid) {
+            std::snprintf(buffer, sizeof(buffer),
+                          "[infer] Böttcher angle arc: start=%.12f, "
+                          "width=%.6g (%zu escaped of %zu samples)\n",
+                          result.arc.start, result.arc.width,
+                          result.arc.escaped, result.arc.samples);
+            std::cout << buffer;
+        }
+        std::snprintf(buffer, sizeof(buffer),
+                      "[infer] searched %zu angles, found %zu multi-ray "
+                      "group(s)\n",
+                      result.candidates, result.groups);
+        std::cout << buffer;
+        std::snprintf(buffer, sizeof(buffer),
+                      "[infer] sampling border scale: %gx\n",
+                      result.sampling_scale);
+        std::cout << buffer;
+        std::cout << "[infer] result: " << result.message << '\n';
+
+        if (!result.ok || result.selected.angles.empty()) {
+            inferred_ = {};
+            std::cout.flush();
+            return;
+        }
+
+        inferred_ = result;
+        const mandel_infer::AngleGroup& selected = result.selected;
+        std::snprintf(buffer, sizeof(buffer),
+                      "[infer] selected group: %zu angle(s), span=%.9g "
+                      "turns, landing %s current view\n",
+                      selected.angles.size(), selected.span,
+                      result.landing_inside_view ? "inside" : "outside");
+        std::cout << buffer;
+        for (const std::string& angle : selected.angles) {
+            std::cout << "[infer]   angle " << angle << '\n';
+        }
+        std::cout << "[infer] landing re = " << selected.landing_re_text
+                  << '\n';
+        std::cout << "[infer] landing im = " << selected.landing_im_text
+                  << '\n';
+        std::cout.flush();
+    }
+
     int handle_key(int key) {
         const Rect plot = plot_rect();
         switch (key) {
         case 'f':
         case 'F':
-        case 'r':
-        case 'R':
         case FL_Home:
             fit_view();
+            update_hover(mouse_x_, mouse_y_);
+            redraw();
+            return 1;
+
+        case 'r':
+        case 'R':
+            run_inference();
             update_hover(mouse_x_, mouse_y_);
             redraw();
             return 1;
@@ -1481,7 +1578,7 @@ private:
 
         fl_font(FL_HELVETICA, 11);
         fl_color(muted_text_color());
-        fl_draw("Drag: pan | Wheel: zoom | R: fit | C: origin | F5: recompute M-set | M: M-set | Q: quit",
+        fl_draw("Drag: pan | Wheel: zoom | F: fit | C: origin | R: infer angles | F5: recompute M-set | M: M-set | Q: quit",
                 16, 43);
 
         char info[160];
@@ -1705,6 +1802,157 @@ private:
                 fl_line(px - 6, py + 6, px + 6, py - 6);
             }
             fl_line_style(0);
+        }
+    }
+
+    void draw_inferred(const Rect& plot) const {
+        if (!inferred_.ok) {
+            return;
+        }
+        const mandel_infer::AngleGroup& selected = inferred_.selected;
+
+        if (!selected.rays.empty()) {
+            fl_line_style(FL_SOLID, 2);
+            fl_color(inferred_ray_color());
+            for (const std::vector<mandel_infer::RayPoint>& ray :
+                 selected.rays) {
+                bool previous_valid = false;
+                double previous_x = 0.0;
+                double previous_y = 0.0;
+                for (const mandel_infer::RayPoint& point : ray) {
+                    const double world_x = point.re - origin_offset_x_;
+                    const double world_y = point.im - origin_offset_y_;
+                    bool current_valid = std::isfinite(world_x) &&
+                                         std::isfinite(world_y);
+                    double current_x = 0.0;
+                    double current_y = 0.0;
+                    if (current_valid) {
+                        current_x = screen_x(world_x, plot);
+                        current_y = screen_y(world_y, plot);
+                        current_valid = std::isfinite(current_x) &&
+                                        std::isfinite(current_y);
+                    }
+                    if (previous_valid && current_valid) {
+                        double x0 = previous_x;
+                        double y0 = previous_y;
+                        double x1 = current_x;
+                        double y1 = current_y;
+                        if (clip_segment(x0, y0, x1, y1, plot.x, plot.y,
+                                         plot.x + plot.w - 1.0,
+                                         plot.y + plot.h - 1.0)) {
+                            fl_line(static_cast<int>(std::lround(x0)),
+                                    static_cast<int>(std::lround(y0)),
+                                    static_cast<int>(std::lround(x1)),
+                                    static_cast<int>(std::lround(y1)));
+                        }
+                    }
+                    previous_valid = current_valid;
+                    previous_x = current_x;
+                    previous_y = current_y;
+                }
+            }
+            fl_line_style(0);
+        }
+
+        const double landing_x = selected.landing_re - origin_offset_x_;
+        const double landing_y = selected.landing_im - origin_offset_y_;
+        if (std::isfinite(landing_x) && std::isfinite(landing_y)) {
+            const double sx = screen_x(landing_x, plot);
+            const double sy = screen_y(landing_y, plot);
+            if (std::isfinite(sx) && std::isfinite(sy)) {
+                const int px = static_cast<int>(std::lround(sx));
+                const int py = static_cast<int>(std::lround(sy));
+                if (px >= plot.x - 12 && px <= plot.x + plot.w + 12 &&
+                    py >= plot.y - 12 && py <= plot.y + plot.h + 12) {
+                    fl_color(inferred_landing_color());
+                    fl_line_style(FL_SOLID, 3);
+                    fl_line(px - 9, py - 9, px + 9, py + 9);
+                    fl_line(px - 9, py + 9, px + 9, py - 9);
+                    fl_line_style(0);
+                    fl_pie(px - 4, py - 4, 9, 9, 0.0, 360.0);
+                }
+            }
+        }
+    }
+
+    void draw_inferred_info(const Rect& plot) const {
+        if (!inferred_.ok || inferred_.selected.angles.empty()) {
+            return;
+        }
+
+        const int padding = 8;
+        const int line_height = 15;
+        const int max_text_width = std::max(80, std::min(plot.w - 16, 440));
+        const mandel_infer::AngleGroup& selected = inferred_.selected;
+        fl_font(FL_HELVETICA, 11);
+
+        std::vector<std::string> lines;
+        char header[192];
+        std::snprintf(header, sizeof(header),
+                      "Inferred %zu angle(s), span %.6g turns%s",
+                      selected.angles.size(), selected.span,
+                      inferred_.landing_inside_view
+                          ? ""
+                          : " (landing outside view)");
+        lines.push_back(truncate_text(header, max_text_width));
+        const std::size_t max_angles = 6;
+        for (std::size_t i = 0;
+             i < selected.angles.size() && i < max_angles; ++i) {
+            lines.push_back(truncate_text("  " + selected.angles[i],
+                                          max_text_width));
+        }
+        if (selected.angles.size() > max_angles) {
+            lines.push_back("  ... " +
+                            std::to_string(selected.angles.size() -
+                                           max_angles) +
+                            " more");
+        }
+        lines.push_back(truncate_text(
+            "landing re = " + selected.landing_re_text, max_text_width));
+        lines.push_back(truncate_text(
+            "        im = " + selected.landing_im_text, max_text_width));
+
+        const int max_rows =
+            std::max(1, (plot.h - 16 - 2 * padding) / line_height);
+        if (static_cast<int>(lines.size()) > max_rows) {
+            lines.resize(static_cast<std::size_t>(max_rows));
+            if (!lines.empty()) {
+                lines.back() =
+                    truncate_text(lines.back() + "...", max_text_width);
+            }
+        }
+
+        int text_width = 0;
+        for (const std::string& line : lines) {
+            int tw = 0;
+            int th = 0;
+            fl_measure(line.c_str(), tw, th, 0);
+            text_width = std::max(text_width, tw);
+        }
+        const int box_width =
+            std::min(text_width, max_text_width) + 2 * padding;
+        const int box_height =
+            2 * padding + static_cast<int>(lines.size()) * line_height;
+        int box_x = plot.x + 8;
+        int box_y = plot.y + plot.h - box_height - 8;
+        if (box_x + box_width > plot.x + plot.w - 4) {
+            box_x = plot.x + plot.w - box_width - 4;
+        }
+        if (box_y < plot.y + 4) {
+            box_y = plot.y + 4;
+        }
+        box_x = std::max(box_x, plot.x);
+        box_y = std::max(box_y, plot.y);
+
+        fl_color(info_background());
+        fl_rectf(box_x, box_y, box_width, box_height);
+        fl_color(border_color());
+        fl_rect(box_x, box_y, box_width, box_height);
+        fl_color(text_color());
+        for (std::size_t i = 0; i < lines.size(); ++i) {
+            fl_draw(lines[i].c_str(), box_x + padding,
+                    box_y + padding +
+                        static_cast<int>(i + 1) * line_height - 3);
         }
     }
 
@@ -2087,6 +2335,8 @@ private:
     bool show_mandelbrot_ = true;
     MandelbrotLayer mandelbrot_;
     std::vector<unsigned char> scaled_gray_;
+    mandel_infer::InferOptions infer_options_;
+    mandel_infer::InferResult inferred_;
 };
 
 void print_usage(std::ostream& output) {
@@ -2106,10 +2356,18 @@ void print_usage(std::ostream& output) {
         << "  C                     set origin to the nearest trajectory endpoint\n"
         << "  F5                    recompute the Mandelbrot-set image\n"
         << "  M                     show/hide the Mandelbrot-set image\n"
-        << "  R, Home, double-click fit all trajectories\n"
+        << "  F, Home, double-click fit all trajectories\n"
+        << "  R                     infer external angles from the visible view\n"
         << "  L                     toggle the legend\n"
         << "  + / -                 zoom in / out\n"
         << "  Q, Escape             quit\n"
+        << "\n"
+        << "Reverse-inference options (used by R):\n"
+        << "  --infer-period N       max eventual period searched (default 16)\n"
+        << "  --infer-factor X       denominator limit = X / arc width\n"
+        << "                         (default 64)\n"
+        << "  --infer-samples N      Böttcher-angle scan samples per edge\n"
+        << "                         (default 4096)\n"
         << "\n"
         << "Initial view covers -3 to 3 in both axes (equal aspect).\n"
         << "The Mandelbrot set is drawn behind the trajectories with a\n"
@@ -2122,6 +2380,7 @@ void print_usage(std::ostream& output) {
 int main(int argc, char** argv) {
     try {
         std::vector<std::filesystem::path> inputs;
+        mandel_infer::InferOptions infer_options;
         bool options_enabled = true;
         for (int i = 1; i < argc; ++i) {
             const std::string argument = argv[i];
@@ -2132,6 +2391,52 @@ int main(int argc, char** argv) {
             if (options_enabled && (argument == "-h" || argument == "--help")) {
                 print_usage(std::cout);
                 return 0;
+            }
+            if (options_enabled &&
+                (argument == "--infer-period" || argument == "--infer-factor" ||
+                 argument == "--infer-samples")) {
+                if (i + 1 >= argc) {
+                    std::cerr << "mandel-ray-view: option '" << argument
+                              << "' requires a value\n";
+                    return 1;
+                }
+                const std::string value = argv[++i];
+                char* end = nullptr;
+                if (argument == "--infer-factor") {
+                    const double parsed = std::strtod(value.c_str(), &end);
+                    if (end == value.c_str() || *end != '\0' ||
+                        !std::isfinite(parsed) || !(parsed > 0.0)) {
+                        std::cerr << "mandel-ray-view: invalid value '" << value
+                                  << "' for " << argument << '\n';
+                        return 1;
+                    }
+                    infer_options.denominator_factor = parsed;
+                } else {
+                    const unsigned long parsed =
+                        std::strtoul(value.c_str(), &end, 10);
+                    if (end == value.c_str() || *end != '\0') {
+                        std::cerr << "mandel-ray-view: invalid value '" << value
+                                  << "' for " << argument << '\n';
+                        return 1;
+                    }
+                    if (argument == "--infer-period") {
+                        if (parsed < 1 || parsed > 32) {
+                            std::cerr << "mandel-ray-view: --infer-period "
+                                         "must be between 1 and 32\n";
+                            return 1;
+                        }
+                        infer_options.max_period = parsed;
+                    } else {
+                        if (parsed < 1 || parsed > 65536) {
+                            std::cerr << "mandel-ray-view: --infer-samples "
+                                         "must be between 1 and 65536\n";
+                            return 1;
+                        }
+                        infer_options.scan_samples =
+                            static_cast<int>(parsed);
+                    }
+                }
+                continue;
             }
             if (options_enabled && argument.size() > 1 && argument[0] == '-') {
                 std::cerr << "mandel-ray-view: unknown option '" << argument
@@ -2169,6 +2474,7 @@ int main(int argc, char** argv) {
         Fl_Double_Window window(1100, 760, "Mandelbrot Ray Viewer");
         TrajectoryViewer viewer(0, 0, window.w(), window.h(),
                                 std::move(report.trajectories));
+        viewer.set_infer_options(infer_options);
         window.resizable(viewer);
         window.size_range(560, 420);
         window.show();
