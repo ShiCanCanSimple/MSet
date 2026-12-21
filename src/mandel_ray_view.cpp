@@ -665,12 +665,17 @@ int mandelbrot_iterations_for_scale(double scale) {
                       kMandelbrotMinIterations, kMandelbrotMaxIterations);
 }
 
-void format_tick_label(double value, double step, char* buffer,
-                       std::size_t size) {
-    if (std::fabs(value) < step * 1e-9) {
-        value = 0.0;
+void format_tick_label(double value, double center, double step,
+                       char* buffer, std::size_t size) {
+    double offset = value - center;
+    if (std::fabs(offset) < step * 1e-9) {
+        offset = 0.0;
     }
-    std::snprintf(buffer, size, "%.6g", value);
+    if (offset > 0.0) {
+        std::snprintf(buffer, size, "+%.3g", offset);
+    } else {
+        std::snprintf(buffer, size, "%.3g", offset);
+    }
 }
 
 std::string truncate_text(const std::string& text, int max_width) {
@@ -910,7 +915,8 @@ public:
         draw_grid(plot);
         draw_trajectories(plot, visible_points);
         draw_inferred(plot);
-        draw_origin_info(plot);
+        const int center_info_height = draw_center_info(plot);
+        draw_origin_info(plot, center_info_height);
         draw_legend(plot);
         draw_inferred_info(plot);
         draw_detail_hint(plot, visible_points);
@@ -2115,7 +2121,69 @@ private:
         return lines;
     }
 
-    void draw_origin_info(const Rect& plot) const {
+    int draw_center_info(const Rect& plot) const {
+        if (plot.w <= 0 || plot.h <= 0) {
+            return 0;
+        }
+
+        const int padding = 8;
+        const int line_height = 15;
+        int panel_limit = std::max(160, plot.w - 240);
+        panel_limit = std::min(panel_limit, std::max(80, plot.w - 16));
+        const int max_text_width = panel_limit - 2 * padding;
+
+        fl_font(FL_HELVETICA, 11);
+        char re_buffer[64];
+        char im_buffer[64];
+        std::snprintf(re_buffer, sizeof(re_buffer), "%.17g", view_.center_x);
+        std::snprintf(im_buffer, sizeof(im_buffer), "%.17g", view_.center_y);
+
+        std::vector<std::string> lines;
+        lines.push_back(truncate_text(
+            origin_set_ ? "Center (relative, ticks are offsets):"
+                        : "Center (ticks are offsets):",
+            max_text_width));
+        lines.push_back(
+            truncate_text(std::string("re = ") + re_buffer, max_text_width));
+        lines.push_back(
+            truncate_text(std::string("im = ") + im_buffer, max_text_width));
+
+        int text_width = 0;
+        for (const std::string& line : lines) {
+            int tw = 0;
+            int th = 0;
+            fl_measure(line.c_str(), tw, th, 0);
+            text_width = std::max(text_width, tw);
+        }
+        const int box_width =
+            std::min(text_width, max_text_width) + 2 * padding;
+        const int box_height =
+            2 * padding + static_cast<int>(lines.size()) * line_height;
+        int box_x = plot.x + 8;
+        int box_y = plot.y + 8;
+        if (box_x + box_width > plot.x + plot.w - 4) {
+            box_x = plot.x + plot.w - box_width - 4;
+        }
+        if (box_y + box_height > plot.y + plot.h - 4) {
+            box_y = plot.y + plot.h - box_height - 4;
+        }
+        box_x = std::max(box_x, plot.x);
+        box_y = std::max(box_y, plot.y);
+
+        fl_color(info_background());
+        fl_rectf(box_x, box_y, box_width, box_height);
+        fl_color(border_color());
+        fl_rect(box_x, box_y, box_width, box_height);
+        fl_color(text_color());
+        for (std::size_t i = 0; i < lines.size(); ++i) {
+            fl_draw(lines[i].c_str(), box_x + padding,
+                    box_y + padding +
+                        static_cast<int>(i + 1) * line_height - 3);
+        }
+        return box_height + 4;
+    }
+
+    void draw_origin_info(const Rect& plot, int top_offset) const {
         if (!origin_set_) {
             return;
         }
@@ -2142,8 +2210,8 @@ private:
         lines.insert(lines.end(), re_lines.begin(), re_lines.end());
         lines.insert(lines.end(), im_lines.begin(), im_lines.end());
 
-        const int max_rows =
-            std::max(1, (plot.h - 16 - 2 * padding) / line_height);
+        const int max_rows = std::max(
+            1, (plot.h - 16 - top_offset - 2 * padding) / line_height);
         if (static_cast<int>(lines.size()) > max_rows) {
             lines.resize(static_cast<std::size_t>(max_rows));
             if (!lines.empty()) {
@@ -2163,7 +2231,7 @@ private:
         const int box_height =
             2 * padding + static_cast<int>(lines.size()) * line_height;
         int box_x = plot.x + 8;
-        int box_y = plot.y + 8;
+        int box_y = plot.y + 8 + top_offset;
         if (box_x + box_width > plot.x + plot.w - 4) {
             box_x = plot.x + plot.w - box_width - 4;
         }
@@ -2328,7 +2396,8 @@ private:
             fl_color(border_color());
             fl_line(px, plot.y + plot.h, px, plot.y + plot.h + 4);
 
-            format_tick_label(value, step, label, sizeof(label));
+            format_tick_label(value, view_.center_x, step, label,
+                              sizeof(label));
             int tw = 0;
             int th = 0;
             fl_measure(label, tw, th, 0);
@@ -2353,7 +2422,8 @@ private:
             fl_color(border_color());
             fl_line(plot.x - 4, py, plot.x, py);
 
-            format_tick_label(value, step, label, sizeof(label));
+            format_tick_label(value, view_.center_y, step, label,
+                              sizeof(label));
             int tw = 0;
             int th = 0;
             fl_measure(label, tw, th, 0);
