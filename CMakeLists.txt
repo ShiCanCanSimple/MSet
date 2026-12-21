@@ -53,6 +53,21 @@ else()
     target_compile_options(mandel-ray-mpfr PRIVATE -Wall -Wextra -O2)
 endif()
 
+add_executable(mandel-ray-irrational src/mandel_ray_irrational.cpp)
+target_compile_features(mandel-ray-irrational PRIVATE cxx_std_17)
+target_include_directories(mandel-ray-irrational PRIVATE
+    ${MPFR_INCLUDE_DIR}
+    ${GMP_INCLUDE_DIR})
+target_link_libraries(mandel-ray-irrational PRIVATE
+    ${MPFR_LIBRARY}
+    ${GMP_LIBRARY})
+
+if(MSVC)
+    target_compile_options(mandel-ray-irrational PRIVATE /W4 /O2)
+else()
+    target_compile_options(mandel-ray-irrational PRIVATE -Wall -Wextra -O2)
+endif()
+
 add_executable(mandel-ray-landpoint src/mandel_ray_landpoint.cpp)
 target_compile_features(mandel-ray-landpoint PRIVATE cxx_std_17)
 target_include_directories(mandel-ray-landpoint PRIVATE

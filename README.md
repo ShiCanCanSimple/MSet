@@ -2,7 +2,8 @@
 
 用 `doc/mandel-exray.pdf` 中的 Newton 迭代算法计算 Mandelbrot 集外射线上的点，并在原算法
 结果的基础上用论文 Exercise 1 的方法进一步修正精度，输出 CSV。仓库同时提供 `double`
-版本 `mandel-ray`、MPFR 任意精度版本 `mandel-ray-mpfr`、MPFR 任意精度落点计算工具
+版本 `mandel-ray`、MPFR 任意精度版本 `mandel-ray-mpfr`、无理数（代数数）角度版本
+`mandel-ray-irrational`、MPFR 任意精度落点计算工具
 `mandel-ray-landpoint`、组合角度工具 `mandel-ray-angles`、用 FLTK 编写的轨迹查看器
 `mandel-ray-view`，以及基于 GMP 的任意精度二进制小数/拼接工具 `binfrac`。
 
@@ -14,7 +15,8 @@ cmake --build build
 ```
 
 `mandel-ray-angles` 需要 GMP 和 GMP 的 C++ 绑定（`gmp.h`、`gmpxx.h`、`libgmp`、
-`libgmpxx`）；`mandel-ray-mpfr`、`mandel-ray-landpoint` 和 `binfrac` 还需要 MPFR
+`libgmpxx`）；`mandel-ray-mpfr`、`mandel-ray-irrational`、`mandel-ray-landpoint` 和
+`binfrac` 还需要 MPFR
 （例如 Debian/Ubuntu 上的 `libmpfr-dev`、`libgmp-dev`）。CMake 找不到 `mpfr.h`、
 `gmp.h`、`gmpxx.h`、`libmpfr`、`libgmp` 或 `libgmpxx` 时会报错。
 
@@ -35,6 +37,7 @@ MPFR 和 GMP，因此也需要上文列出的 MPFR/GMP 开发文件。
 ```sh
 g++ -std=c++17 -O2 -Wall -Wextra src/mandel_ray.cpp -o mandel-ray
 g++ -std=c++17 -O2 -Wall -Wextra src/mandel_ray_mpfr.cpp -o mandel-ray-mpfr -lmpfr -lgmp
+g++ -std=c++17 -O2 -Wall -Wextra src/mandel_ray_irrational.cpp -o mandel-ray-irrational -lmpfr -lgmp
 g++ -std=c++17 -O2 -Wall -Wextra src/mandel_ray_landpoint.cpp -o mandel-ray-landpoint -lmpfr -lgmp
 g++ -std=c++17 -O2 -Wall -Wextra src/mandel_ray_angles.cpp -o mandel-ray-angles -lgmpxx -lgmp
 g++ -std=c++17 -O2 -Wall -Wextra src/binfrac.cpp -o binfrac -lgmpxx -lgmp
@@ -174,6 +177,97 @@ MPFR 版可以继续计算双精度版在较大深度下因舍入而无法计算
 没有限制：若要稳定计算到深度 `D`，MPFR 精度通常应明显大于 `D` 加所需的有效精度位数。
 例如默认的 256 位精度可以计算 `1/2` 射线到 `D = 100`，但这不是理论保证；可以通过
 `-P` 提高精度。精度提高后运行时间和内存占用也会增加。
+
+## 无理数（代数数）角度版本
+
+可执行文件名为 `mandel-ray-irrational`，它把外角度从有理数推广到代数数：角度来自整系数
+多项式
+
+```text
+P(x) = a_n x^n + a_{n-1} x^{n-1} + ... + a_1 x + a_0
+```
+
+的一个根。输入系数时按从高次幂到低次幂的顺序给出：
+
+```sh
+./build/mandel-ray-irrational [选项] a_n a_{n-1} ... a_0
+./build/mandel-ray-irrational [选项] --poly "a_n ... a_0"
+```
+
+例如 `1 1 -1` 表示 `x^2+x-1`，`1 0 -2` 表示 `x^2-2`，`3 -1` 表示 `3x-1`。
+系数可以是任意大的十进制整数，也可以带正负号。
+
+程序先在复数域中求多项式的一个根 `z`，然后按 `--root-part` 取 `z` 的实部或虚部，
+模 1 约化到 `[0,1)` 后作为外角度 `theta`；随后使用与 `mandel-ray-mpfr` 相同的算法
+计算外射线。外射线迭代内部的起点始终是论文中的
+`c_0 = R*exp(2*pi*i*theta)`，`-c/--initial` 不会改变它，也不参与外射线的 Newton 迭代。
+
+### 多项式求根与初值
+
+| 选项 | 含义 | 默认值 |
+| --- | --- | --- |
+| `-c, --initial V` | 对多项式做 Newton 求根时使用的复初值 `z_0` | 自动选择 |
+| `--root-part PART` | 用根的实部还是虚部作为角度：`re` 或 `im` | `re` |
+| `--root-index N` | 直接选择第 `N` 个不同的实根（从 0 开始、按数值递增），不使用 Newton 求根 | 不使用 |
+
+`--initial` 的初值可以是复数，支持 `a+bi`、`a-bi`、`bi`、`i`、`-i`、实数以及
+`a,b` 两种分量写法，例如：
+
+```sh
+./build/mandel-ray-irrational -c "1+2i" 1 1 -1
+./build/mandel-ray-irrational -c "0.5-0.25i" 1 0 -2
+./build/mandel-ray-irrational -c i --root-part im 1 1 1
+```
+
+给定初值后，程序在 MPFR 中用复 Newton 迭代求解 `P(z)=0`。求得的根可以是复数；例如
+`x^2+x+1` 的根是 `-1/2 ± sqrt(3)/2 i`，用 `-c i --root-part im` 可以得到角度
+`sqrt(3)/2 ≈ 0.8660254`，用 `--root-part re` 则得到 `-1/2` 模 1 后的 `0.5`。
+初值只影响选到哪个根；不同的初值可能收敛到不同的根。
+
+未指定 `--initial` 时，程序自动选择根：
+
+- 若多项式在 `[0,1)` 内恰有一个实根（根 1 与根 0 都给出角度 0），使用该实根；
+- 否则若在 `[0,1)` 内没有根且恰有一个大于 1 的实根，使用该实根并模 1；
+- 若只有一个实根但它在 `[0,1]` 之外，也使用它并模 1；
+- 若上述规则不能唯一确定一个实根（例如区间内有多个根，或没有实根），程序从固定
+  初值列表 `0, 1, -1, i, -i, 1+i, ...` 依次尝试复 Newton 迭代，使用第一个收敛的根。
+
+实根隔离使用 GMP 有理数上的 Sturm 序列与精确二分；复根使用 MPFR 复 Newton 迭代。
+`--root-index N` 与 `--initial` 互斥；`N` 按所有不同实根从小到大编号。多项式有重根时
+程序先取无平方因子部分，只保留不同的根。根按照 `--root-part` 取出的实部或虚部再模 1
+约化为 `[0,1)` 中的角度。
+
+### 输出
+
+| 选项 | 含义 | 默认值 |
+| --- | --- | --- |
+| `--part PART` | 外射线点输出分量：`re`、`im` 或 `both` | `both` |
+
+其余 `-P`、`-R`、`-D`、`-S`、`-L`、`-t`、`-o`、`--refine`、`--no-refine` 选项与
+`mandel-ray-mpfr` 含义相同；`-t` 的默认值同样是 `2^-(P-16)`。CSV 表头例如默认的
+`both` 为：
+
+`poly,theta,m,k,j,r,re,im,newton_iterations,refine_iterations,refined,residual`
+
+其中 `poly` 是空格分隔的输入系数，`theta` 是最终使用的角度（取自根的实部或虚部并
+模 1）的高精度十进制近似；其余列与 `mandel-ray-mpfr` 相同。`--part re` 或
+`--part im` 时只写出对应的一个分量列。
+
+输出文件名格式为 `poly_<系数>_<root-tag>_<part>.csv`，其中 `root-tag` 用于区分根的
+选择方式：`--initial` 时为 `seed` 加初值文本的短哈希，`--root-index` 或自动
+选到实根时为 `r<N>`，自动回退到复 Newton 时为 `auto`。程序成功时会在标准输出打印
+最终文件路径。
+
+```sh
+./build/mandel-ray-irrational -P 256 -o out-irr 1 1 -1
+# out-irr/poly_1_1_-1_r1_both.csv
+
+./build/mandel-ray-irrational -P 512 --root-part im -c i \
+    -o out-irr 1 1 1
+# theta = sqrt(3)/2，文件名由程序打印
+
+./build/mandel-ray-irrational -P 256 -c "0.5+0.5i" -o out-irr 1 0 -2
+```
 
 ## 落点计算工具
 
