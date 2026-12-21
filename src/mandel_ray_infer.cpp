@@ -2199,6 +2199,47 @@ std::vector<std::uint64_t> divisors_of_odd_repunit(std::uint64_t d) {
     return divisors;
 }
 
+// Divisors of 2^d - 1 whose multiplicative order of 2 is exactly d.  Such
+// odd denominators give angles whose eventual period is exactly d.
+std::vector<std::uint64_t> odd_parts_of_exact_period(std::uint64_t d) {
+    std::vector<std::uint64_t> result;
+    if (d == 0 || d > 32) {
+        return result;
+    }
+    for (std::uint64_t odd_part : divisors_of_odd_repunit(d)) {
+        bool has_smaller_period = false;
+        for (std::uint64_t e = 1; e < d; ++e) {
+            if (d % e != 0) {
+                continue;
+            }
+            const std::uint64_t repunit = (1ULL << e) - 1;
+            if (repunit % odd_part == 0) {
+                has_smaller_period = true;
+                break;
+            }
+        }
+        if (!has_smaller_period) {
+            result.push_back(odd_part);
+        }
+    }
+    return result;
+}
+
+// Length of the canonical binary expansion of an angle:
+// preperiod bits plus the minimal repeating period, or just the finite prefix
+// when the denominator is a power of two.
+std::uint64_t binary_expansion_length(const infer::Angle& angle) {
+    const infer::AngleInfo info = infer::compute_angle_info(angle);
+    const mp_bitcnt_t preperiod = mpz_scan1(angle.den.value, 0);
+    infer::BigInt odd_part;
+    mpz_tdiv_q_2exp(odd_part.value, angle.den.value, preperiod);
+    if (mpz_cmp_ui(odd_part.value, 1) == 0) {
+        return std::max<std::uint64_t>(
+            1, static_cast<std::uint64_t>(preperiod));
+    }
+    return static_cast<std::uint64_t>(preperiod) + info.period;
+}
+
 struct RayTrace {
     std::vector<infer::MpComplex> points;
     std::vector<RayPoint> display;
@@ -2363,6 +2404,15 @@ AngleArc bottcher_arc(double re_min, double re_max, double im_min,
 InferResult infer(const InferOptions& options) {
     InferResult result;
 
+    const bool shortest_mode = options.shortest_binary;
+    const std::uint64_t exact_period =
+        shortest_mode ? 0 : options.exact_period;
+    if (exact_period > 32) {
+        result.message =
+            "requested period exceeds the supported limit of 32";
+        return result;
+    }
+
     const double re_min = options.re_min;
     const double re_max = options.re_max;
     const double im_min = options.im_min;
@@ -2417,15 +2467,76 @@ InferResult infer(const InferOptions& options) {
     std::map<std::string, FoundGroup> groups;
     bool candidate_limit_hit = false;
 
-    for (std::uint64_t d = 1; d <= max_period && !candidate_limit_hit; ++d) {
-        for (std::uint64_t odd_part : divisors_of_odd_repunit(d)) {
+    auto record_group = [&](const std::vector<infer::Angle>& group) {
+        if (group.empty()) {
+            return;
+        }
+        std::size_t low = 0;
+        std::size_t high = 0;
+        double low_offset =
+            circular_offset(angle_value(group[0]), search_start);
+        double high_offset = low_offset;
+        for (std::size_t i = 1; i < group.size(); ++i) {
+            const double offset =
+                circular_offset(angle_value(group[i]), search_start);
+            if (offset < low_offset) {
+                low_offset = offset;
+                low = i;
+            }
+            if (offset > high_offset) {
+                high_offset = offset;
+                high = i;
+            }
+        }
+        const double span = exact_forward_span(group[low], group[high]);
+        std::string key;
+        FoundGroup found;
+        for (const infer::Angle& member : group) {
+            const std::string text = angle_text(member);
+            if (!key.empty()) {
+                key.push_back(';');
+            }
+            key += text;
+            found.texts.push_back(text);
+            found.angles.push_back(member);
+        }
+        found.span = span;
+        groups.emplace(std::move(key), std::move(found));
+    };
+
+    bool have_shortest = false;
+    infer::Angle shortest_angle;
+    std::uint64_t shortest_length = 0;
+
+    const std::uint64_t period_begin = exact_period > 0 ? exact_period : 1;
+    const std::uint64_t period_end =
+        exact_period > 0 ? exact_period : max_period;
+    for (std::uint64_t d = period_begin;
+         d <= period_end && !candidate_limit_hit; ++d) {
+        if (shortest_mode && have_shortest && d > shortest_length) {
+            break;
+        }
+        const std::vector<std::uint64_t> odd_parts =
+            exact_period > 0 ? odd_parts_of_exact_period(d)
+                             : divisors_of_odd_repunit(d);
+        for (std::uint64_t odd_part : odd_parts) {
             if (odd_part > denominator_limit) {
                 continue;
             }
-            if (!seen_odd_parts.insert(odd_part).second) {
+            if (exact_period == 0 &&
+                !seen_odd_parts.insert(odd_part).second) {
                 continue;
             }
             for (std::uint64_t q = odd_part, s = 0;; ++s) {
+                if (shortest_mode && have_shortest) {
+                    const std::uint64_t length =
+                        odd_part == 1
+                            ? std::max<std::uint64_t>(1, s)
+                            : static_cast<std::uint64_t>(s) + d;
+                    if (length > shortest_length) {
+                        break;
+                    }
+                }
                 for (const auto& segment : segments) {
                     const long double lo =
                         static_cast<long double>(segment.first) * q;
@@ -2462,6 +2573,20 @@ InferResult infer(const InferOptions& options) {
                         }
                         ++result.candidates;
                         const infer::Angle angle = angle_from_uint(p, q);
+                        if (shortest_mode) {
+                            const std::uint64_t length =
+                                binary_expansion_length(angle);
+                            if (!have_shortest ||
+                                length < shortest_length ||
+                                (length == shortest_length &&
+                                 infer::angle_less(angle,
+                                                   shortest_angle))) {
+                                have_shortest = true;
+                                shortest_angle = angle;
+                                shortest_length = length;
+                            }
+                            continue;
+                        }
                         std::vector<infer::Angle> group;
                         try {
                             group = landing_angles(angle);
@@ -2484,38 +2609,7 @@ InferResult infer(const InferOptions& options) {
                         if (!all_inside) {
                             continue;
                         }
-                        std::size_t low = 0;
-                        std::size_t high = 0;
-                        double low_offset = circular_offset(
-                            angle_value(group[0]), search_start);
-                        double high_offset = low_offset;
-                        for (std::size_t i = 1; i < group.size(); ++i) {
-                            const double offset = circular_offset(
-                                angle_value(group[i]), search_start);
-                            if (offset < low_offset) {
-                                low_offset = offset;
-                                low = i;
-                            }
-                            if (offset > high_offset) {
-                                high_offset = offset;
-                                high = i;
-                            }
-                        }
-                        const double span =
-                            exact_forward_span(group[low], group[high]);
-                        std::string key;
-                        FoundGroup found;
-                        for (const infer::Angle& member : group) {
-                            const std::string text = angle_text(member);
-                            if (!key.empty()) {
-                                key.push_back(';');
-                            }
-                            key += text;
-                            found.texts.push_back(text);
-                            found.angles.push_back(member);
-                        }
-                        found.span = span;
-                        groups.emplace(std::move(key), std::move(found));
+                        record_group(group);
                     }
                     if (candidate_limit_hit) {
                         break;
@@ -2532,12 +2626,26 @@ InferResult infer(const InferOptions& options) {
         }
     }
 
+    if (shortest_mode && have_shortest) {
+        try {
+            record_group(landing_angles(shortest_angle));
+        } catch (const std::exception&) {
+        }
+    }
+
     result.groups = groups.size();
     if (groups.empty()) {
-        result.message = candidate_limit_hit
-                             ? "candidate limit reached before any group was found"
-                             : "no multi-ray group with all angles inside the "
-                               "visible Böttcher-angle arc";
+        if (candidate_limit_hit) {
+            result.message =
+                "candidate limit reached before any group was found";
+        } else if (shortest_mode) {
+            result.message =
+                "no rational angle found in the visible Böttcher-angle arc";
+        } else {
+            result.message =
+                "no multi-ray group with all angles inside the visible "
+                "Böttcher-angle arc";
+        }
         return result;
     }
 

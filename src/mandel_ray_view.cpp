@@ -1,6 +1,7 @@
 #include <FL/Fl.H>
 #include <FL/Fl_Double_Window.H>
 #include <FL/Fl_Widget.H>
+#include <FL/fl_ask.H>
 #include <FL/fl_draw.H>
 
 #include <mpfr.h>
@@ -9,6 +10,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -1424,7 +1426,7 @@ private:
         }
     }
 
-    void run_inference() {
+    void run_inference(std::uint64_t exact_period, bool shortest_binary) {
         const Rect plot = plot_rect();
         double x_min = 0.0;
         double x_max = 0.0;
@@ -1442,6 +1444,8 @@ private:
         options.re_max = x_max + origin_offset_x_;
         options.im_min = y_min + origin_offset_y_;
         options.im_max = y_max + origin_offset_y_;
+        options.exact_period = exact_period;
+        options.shortest_binary = shortest_binary;
 
         char buffer[256];
         std::snprintf(buffer, sizeof(buffer),
@@ -1449,8 +1453,17 @@ private:
                       options.re_min, options.re_max, options.im_min,
                       options.im_max);
         std::cout << buffer;
-        std::cout << "[infer] searching external angles in the visible "
-                     "Böttcher-angle arc...\n";
+        if (shortest_binary) {
+            std::cout << "[infer] selecting the angle with the shortest "
+                         "binary expansion in the visible Böttcher-angle "
+                         "arc...\n";
+        } else {
+            std::snprintf(buffer, sizeof(buffer),
+                          "[infer] searching external angles with exact "
+                          "eventual period %llu...\n",
+                          static_cast<unsigned long long>(exact_period));
+            std::cout << buffer;
+        }
         std::cout.flush();
 
         mandel_infer::InferResult result = mandel_infer::infer(options);
@@ -1521,12 +1534,44 @@ private:
             redraw();
             return 1;
 
-        case 'r':
-        case 'R':
-            run_inference();
+        case '1':
+            run_inference(0, true);
             update_hover(mouse_x_, mouse_y_);
             redraw();
             return 1;
+
+        case '2':
+        case '3':
+        case '4':
+        case '5':
+        case '6':
+        case '7':
+        case '8':
+        case '9':
+            run_inference(static_cast<std::uint64_t>(key - '0'), false);
+            update_hover(mouse_x_, mouse_y_);
+            redraw();
+            return 1;
+
+        case '0':
+        case 'r':
+        case 'R': {
+            const char* text = fl_input(
+                "Enter the exact eventual period to search (1-32):", "10");
+            if (text == nullptr) {
+                return 1;
+            }
+            char* end = nullptr;
+            const unsigned long parsed = std::strtoul(text, &end, 10);
+            if (end == text || *end != '\0' || parsed < 1 || parsed > 32) {
+                fl_alert("Period must be an integer between 1 and 32.");
+                return 1;
+            }
+            run_inference(static_cast<std::uint64_t>(parsed), false);
+            update_hover(mouse_x_, mouse_y_);
+            redraw();
+            return 1;
+        }
 
         case 'c':
         case 'C':
@@ -1631,7 +1676,7 @@ private:
 
         fl_font(FL_HELVETICA, 11);
         fl_color(muted_text_color());
-        fl_draw("Drag: pan | Wheel: zoom | F: fit | C: origin | R: infer angles | F5: recompute M-set | M: M-set | Q: quit",
+        fl_draw("Drag: pan | Wheel: zoom | F: fit | C: origin | 1: shortest binary | 2-9: period | 0/R: period dialog | F5: recompute M-set | M: M-set | Q: quit",
                 16, 43);
 
         char info[160];
@@ -2410,13 +2455,15 @@ void print_usage(std::ostream& output) {
         << "  F5                    recompute the Mandelbrot-set image\n"
         << "  M                     show/hide the Mandelbrot-set image\n"
         << "  F, Home, double-click fit all trajectories\n"
-        << "  R                     infer external angles from the visible view\n"
+        << "  1                     infer from the shortest-binary angle in view\n"
+        << "  2-9                   infer with that exact eventual period\n"
+        << "  0 or R                ask for an exact eventual period (1-32)\n"
         << "  L                     toggle the legend\n"
         << "  + / -                 zoom in / out\n"
         << "  Q, Escape             quit\n"
         << "\n"
-        << "Reverse-inference options (used by R):\n"
-        << "  --infer-period N       max eventual period searched (default 16)\n"
+        << "Reverse-inference options:\n"
+        << "  --infer-period N       period limit for key 1 (default 32)\n"
         << "  --infer-factor X       denominator limit = X / arc width\n"
         << "                         (default 64)\n"
         << "  --infer-samples N      Böttcher-angle scan samples per edge\n"

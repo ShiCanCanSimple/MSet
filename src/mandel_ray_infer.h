@@ -50,7 +50,15 @@ struct InferOptions {
     // whose eventual period is at most max_period.  The denominator limit is
     // chosen from the width of the visible angle arc so that the search stays
     // stable under deeper zooming.
-    std::uint64_t max_period = 16;
+    std::uint64_t max_period = 32;
+    // When nonzero, only angles whose eventual period is exactly this value
+    // are searched.  This takes precedence over max_period.
+    std::uint64_t exact_period = 0;
+    // When true, ignore the period search order and select the rational angle
+    // in the visible arc whose canonical binary expansion is shortest
+    // (preperiod length plus minimal period length; a finite expansion has no
+    // repeating part).  The selected angle's landing group is then used.
+    bool shortest_binary = false;
     double denominator_factor = 64.0;
     std::uint64_t min_denominator = 512;
     std::uint64_t max_denominator = 1ULL << 31;
@@ -89,6 +97,10 @@ AngleArc bottcher_arc(double re_min, double re_max, double im_min,
 // view is selected and its external rays are traced.  If no tested group lands
 // inside the view, the group whose landing point is closest to the view is
 // returned with landing_inside_view set to false.
+//
+// InferOptions::exact_period restricts the search to that exact eventual
+// period; InferOptions::shortest_binary selects the angle with the shortest
+// canonical binary expansion in the visible arc instead.
 InferResult infer(const InferOptions& options);
 
 } // namespace mandel_infer
