@@ -870,6 +870,10 @@ std::string truncate_text(const std::string& text, int max_width) {
     std::string candidate = text;
     while (!candidate.empty()) {
         const std::string trial = candidate + "...";
+        // fl_measure treats the incoming width as a wrap limit, so reset it
+        // before every measurement to measure the full unwrapped string.
+        tw = 0;
+        th = 0;
         fl_measure(trial.c_str(), tw, th, 0);
         if (tw <= max_width) {
             return trial;
@@ -1099,6 +1103,7 @@ public:
         fl_rect(plot.x - 1, plot.y - 1, plot.w + 2, plot.h + 2);
         draw_ticks(plot);
         draw_status(plot);
+        draw_help_overlay(plot);
     }
 
 private:
@@ -2038,6 +2043,11 @@ private:
             redraw();
             return 1;
 
+        case FL_F + 1:
+            show_help_ = !show_help_;
+            redraw();
+            return 1;
+
         case 'l':
         case 'L':
             show_legend_ = !show_legend_;
@@ -2117,7 +2127,7 @@ private:
 
         fl_font(FL_HELVETICA, 11);
         fl_color(muted_text_color());
-        fl_draw("Drag: pan | Wheel: zoom | F: fit | C: origin | 1: shortest binary | 2-9: period | 0/R: period dialog | F5: recompute M-set | M: M-set | Q: quit",
+        fl_draw("Drag: pan | Wheel: zoom | F: fit | C: origin | 1: shortest binary | 2-9: period | 0/R: period dialog | F5: recompute M-set | M: M-set | F1: help | Q: quit",
                 16, 43);
 
         char info[160];
@@ -2803,6 +2813,121 @@ private:
         }
     }
 
+    void draw_help_overlay(const Rect& plot) const {
+        if (!show_help_) {
+            return;
+        }
+
+        struct HelpEntry {
+            const char* key;
+            const char* action;
+        };
+        static const HelpEntry entries[] = {
+            {"Left drag", "pan"},
+            {"Mouse wheel", "zoom around the cursor"},
+            {"Left double-click", "fit all trajectories"},
+            {"Arrow keys", "pan"},
+            {"+ / -", "zoom in / out around the view center"},
+            {"F / Home", "fit all trajectories"},
+            {"C", "set origin to the nearest trajectory endpoint"},
+            {"1", "infer from the shortest-binary angle in view"},
+            {"2-9", "infer with that exact eventual period"},
+            {"0 / R", "enter an exact eventual period (1-32)"},
+            {"M", "show / hide the Mandelbrot set"},
+            {"P / Shift+P", "cycle M-set precision (forward / backward)"},
+            {"F5", "recompute the Mandelbrot-set image"},
+            {"L", "show / hide the legend"},
+            {"Q / Esc", "quit"},
+            {"F1", "show / hide this help"},
+        };
+        const int entry_count =
+            static_cast<int>(sizeof(entries) / sizeof(entries[0]));
+        const int padding = 10;
+        const int gap = 16;
+        const int title_height = 22;
+        const int line_height = 15;
+        const int max_panel_width = std::max(200, plot.w - 16);
+        const int max_panel_height = std::max(80, plot.h - 12);
+
+        fl_font(FL_HELVETICA, 11);
+        int key_width = 0;
+        int action_width = 0;
+        for (int i = 0; i < entry_count; ++i) {
+            int tw = 0;
+            int th = 0;
+            fl_measure(entries[i].key, tw, th, 0);
+            key_width = std::max(key_width, tw);
+            tw = 0;
+            th = 0;
+            fl_measure(entries[i].action, tw, th, 0);
+            action_width = std::max(action_width, tw);
+        }
+
+        const int inner_width = max_panel_width - 2 * padding;
+        key_width = std::min(key_width, inner_width / 2);
+        const int natural_width =
+            padding * 2 + key_width + gap + action_width;
+        const int panel_width =
+            std::min(max_panel_width, std::max(natural_width, 460));
+        const int action_max_width = std::max(
+            0, panel_width - 2 * padding - key_width - gap);
+        const int available_rows = std::max(
+            1, (max_panel_height - 2 * padding - title_height) / line_height);
+        int row_count = std::min(entry_count, available_rows);
+        const bool truncated = row_count < entry_count;
+        if (truncated && row_count > 0) {
+            // Keep the final available row for the "more" summary.
+            --row_count;
+        }
+        const int total_rows = row_count + (truncated ? 1 : 0);
+        const int panel_height =
+            padding * 2 + title_height + total_rows * line_height;
+
+        int panel_x = plot.x + (plot.w - panel_width) / 2;
+        int panel_y = plot.y + (plot.h - panel_height) / 2;
+        panel_x =
+            std::max(plot.x, std::min(panel_x, plot.x + plot.w - panel_width));
+        panel_y = std::max(
+            plot.y, std::min(panel_y, plot.y + plot.h - panel_height));
+
+        fl_color(info_background());
+        fl_rectf(panel_x, panel_y, panel_width, panel_height);
+        fl_color(border_color());
+        fl_rect(panel_x, panel_y, panel_width, panel_height);
+
+        fl_font(FL_HELVETICA_BOLD, 13);
+        fl_color(text_color());
+        fl_draw("Keyboard shortcuts", panel_x + padding,
+                panel_y + padding + 12);
+        fl_font(FL_HELVETICA, 11);
+        fl_color(border_color());
+        fl_line(panel_x + padding, panel_y + padding + title_height - 6,
+                panel_x + panel_width - padding,
+                panel_y + padding + title_height - 6);
+
+        for (int i = 0; i < row_count; ++i) {
+            const int row_y =
+                panel_y + padding + title_height + i * line_height;
+            const std::string key = truncate_text(entries[i].key, key_width);
+            const std::string action =
+                truncate_text(entries[i].action, action_max_width);
+            fl_color(text_color());
+            fl_draw(key.c_str(), panel_x + padding, row_y + line_height - 4);
+            fl_color(muted_text_color());
+            fl_draw(action.c_str(), panel_x + padding + key_width + gap,
+                    row_y + line_height - 4);
+        }
+        if (truncated) {
+            char more_text[64];
+            std::snprintf(more_text, sizeof(more_text),
+                          "... %d more shortcuts", entry_count - row_count);
+            fl_color(muted_text_color());
+            fl_draw(more_text, panel_x + padding,
+                    panel_y + padding + title_height +
+                        row_count * line_height + line_height - 4);
+        }
+    }
+
     void draw_ticks(const Rect& plot) const {
         WorldRect rect;
         if (!visible_world_rect_big(plot, rect)) {
@@ -2929,6 +3054,7 @@ private:
     std::size_t total_land_points_ = 0;
     View view_;
     bool show_legend_ = true;
+    bool show_help_ = false;
     bool dragging_ = false;
     bool hover_valid_ = false;
     int last_x_ = 0;
@@ -2978,6 +3104,7 @@ void print_usage(std::ostream& output) {
         << "  0 or R                ask for an exact eventual period (1-32)\n"
         << "  L                     toggle the legend\n"
         << "  + / -                 zoom in / out\n"
+        << "  F1                    show/hide all shortcut help\n"
         << "  Q, Escape             quit\n"
         << "\n"
         << "Reverse-inference options:\n"
