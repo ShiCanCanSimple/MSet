@@ -38,6 +38,10 @@ constexpr int kMandelbrotMinIterations = 256;
 constexpr int kMandelbrotMaxIterations = 4096;
 constexpr double kMandelbrotIterationScale = 100.0;
 constexpr double kMandelbrotIterationsPerZoom = 64.0;
+// The view itself is kept in MPFR so panning and tick generation keep
+// working far past double's absolute resolution.  This is wide enough for
+// the existing 1e-300 zoom limit even for coordinates of order one.
+constexpr mpfr_prec_t kViewPrecisionBits = 1280;
 
 struct Point {
     double x = 0.0;
@@ -68,32 +72,6 @@ struct Rect {
     }
 };
 
-struct View {
-    double center_x = 0.0;
-    double center_y = 0.0;
-    double scale = 1.0;
-};
-
-struct Ticks {
-    double first = 0.0;
-    double step = 1.0;
-    int count = 0;
-};
-
-struct MandelbrotLayer {
-    bool valid = false;
-    int width = 0;
-    int height = 0;
-    std::vector<unsigned char> pixels;
-    double left = 0.0;
-    double right = 0.0;
-    double top = 0.0;
-    double bottom = 0.0;
-    int max_iterations = 0;
-    bool used_cuda = false;
-    double render_ms = 0.0;
-};
-
 class BigFloat {
 public:
     explicit BigFloat(mpfr_prec_t precision) {
@@ -104,8 +82,32 @@ public:
         mpfr_clear(value_);
     }
 
-    BigFloat(const BigFloat&) = delete;
-    BigFloat& operator=(const BigFloat&) = delete;
+    BigFloat(const BigFloat& other) {
+        mpfr_init2(value_, mpfr_get_prec(other.value_));
+        mpfr_set(value_, other.value_, MPFR_RNDN);
+    }
+
+    BigFloat(BigFloat&& other) noexcept {
+        mpfr_init2(value_, 2);
+        mpfr_swap(value_, other.value_);
+    }
+
+    BigFloat& operator=(const BigFloat& other) {
+        if (this != &other) {
+            if (mpfr_get_prec(value_) != mpfr_get_prec(other.value_)) {
+                mpfr_set_prec(value_, mpfr_get_prec(other.value_));
+            }
+            mpfr_set(value_, other.value_, MPFR_RNDN);
+        }
+        return *this;
+    }
+
+    BigFloat& operator=(BigFloat&& other) noexcept {
+        if (this != &other) {
+            mpfr_swap(value_, other.value_);
+        }
+        return *this;
+    }
 
     mpfr_ptr get() {
         return value_;
@@ -118,6 +120,123 @@ public:
 private:
     mpfr_t value_;
 };
+
+struct View {
+    View()
+        : center_x(kViewPrecisionBits), center_y(kViewPrecisionBits),
+          scale(kViewPrecisionBits) {
+        set(0.0, 0.0, 1.0);
+    }
+
+    View(double center_x_value, double center_y_value, double scale_value)
+        : center_x(kViewPrecisionBits), center_y(kViewPrecisionBits),
+          scale(kViewPrecisionBits) {
+        set(center_x_value, center_y_value, scale_value);
+    }
+
+    void set(double center_x_value, double center_y_value, double scale_value) {
+        mpfr_set_d(center_x.get(), center_x_value, MPFR_RNDN);
+        mpfr_set_d(center_y.get(), center_y_value, MPFR_RNDN);
+        mpfr_set_d(scale.get(), scale_value, MPFR_RNDN);
+    }
+
+    BigFloat center_x;
+    BigFloat center_y;
+    BigFloat scale;
+};
+
+struct WorldRect {
+    WorldRect()
+        : x_min(kViewPrecisionBits), x_max(kViewPrecisionBits),
+          y_min(kViewPrecisionBits), y_max(kViewPrecisionBits) {}
+
+    BigFloat x_min;
+    BigFloat x_max;
+    BigFloat y_min;
+    BigFloat y_max;
+};
+
+struct Ticks {
+    std::vector<BigFloat> values;
+    BigFloat step;
+
+    Ticks() : step(kViewPrecisionBits) {}
+};
+
+struct MandelbrotLayer {
+    bool valid = false;
+    int width = 0;
+    int height = 0;
+    std::vector<unsigned char> pixels;
+    BigFloat left{kViewPrecisionBits};
+    BigFloat right{kViewPrecisionBits};
+    BigFloat top{kViewPrecisionBits};
+    BigFloat bottom{kViewPrecisionBits};
+    int max_iterations = 0;
+    bool used_cuda = false;
+    double render_ms = 0.0;
+    mandelbrot::Precision precision = mandelbrot::Precision::Double;
+};
+
+// Decimal string with enough digits to round-trip the MPFR value at its
+// current precision.  Used to hand full-precision rectangle coordinates to
+// the renderer, whose public request deliberately stays free of MPFR types.
+std::string format_mpfr_decimal(mpfr_srcptr value) {
+    if (mpfr_zero_p(value)) {
+        return "0";
+    }
+    const bool negative = mpfr_signbit(value) != 0;
+    mpfr_exp_t exponent = 0;
+    char* raw = mpfr_get_str(nullptr, &exponent, 10, 0, value, MPFR_RNDN);
+    if (raw == nullptr) {
+        return {};
+    }
+    std::string digits(raw);
+    mpfr_free_str(raw);
+    if (!digits.empty() && (digits[0] == '-' || digits[0] == '+')) {
+        digits.erase(0, 1);
+    }
+    if (digits.empty()) {
+        return "0";
+    }
+
+    std::string result;
+    if (negative) {
+        result.push_back('-');
+    }
+    if (exponent <= 0) {
+        result += "0.";
+        result.append(static_cast<std::size_t>(-exponent), '0');
+        result += digits;
+    } else if (exponent < static_cast<mpfr_exp_t>(digits.size())) {
+        result.append(digits, 0, static_cast<std::size_t>(exponent));
+        result.push_back('.');
+        result.append(digits, static_cast<std::size_t>(exponent),
+                      std::string::npos);
+    } else {
+        result += digits;
+        result.append(
+            static_cast<std::size_t>(exponent -
+                                     static_cast<mpfr_exp_t>(digits.size())),
+            '0');
+    }
+    return result;
+}
+
+// General display formatting with a caller-chosen number of significant
+// digits.  Used by the center panel and cursor readout, which must stay
+// useful when the mouse/view resolution is far below double precision.
+std::string format_mpfr_general(mpfr_srcptr value, int significant_digits) {
+    char* text = nullptr;
+    const int length = mpfr_asprintf(&text, "%.*Rg",
+                                     std::max(1, significant_digits), value);
+    if (length < 0 || text == nullptr) {
+        return {};
+    }
+    std::string result(text);
+    mpfr_free_str(text);
+    return result;
+}
 
 Fl_Color window_background() {
     static const Fl_Color color = fl_rgb_color(15, 18, 26);
@@ -611,42 +730,94 @@ LoadReport load_inputs(const std::vector<std::filesystem::path>& inputs) {
     return report;
 }
 
-double nice_step(double raw) {
+struct NiceStep {
+    int exponent = 0;
+    int multiplier = 1;
+};
+
+NiceStep select_nice_step(double raw) {
     if (!(raw > 0.0) || !std::isfinite(raw)) {
-        return 1.0;
+        return NiceStep{};
     }
     const double exponent = std::floor(std::log10(raw));
     const double base = std::pow(10.0, exponent);
     const double fraction = raw / base;
+    NiceStep selection;
+    selection.exponent = static_cast<int>(exponent);
     if (fraction <= 1.0) {
-        return base;
+        selection.multiplier = 1;
+    } else if (fraction <= 2.0) {
+        selection.multiplier = 2;
+    } else if (fraction <= 5.0) {
+        selection.multiplier = 5;
+    } else {
+        selection.multiplier = 1;
+        ++selection.exponent;
     }
-    if (fraction <= 2.0) {
-        return 2.0 * base;
-    }
-    if (fraction <= 5.0) {
-        return 5.0 * base;
-    }
-    return 10.0 * base;
+    return selection;
 }
 
-Ticks make_ticks(double minimum, double maximum, double step) {
+void make_nice_step(const NiceStep& selection, BigFloat& step) {
+    BigFloat power(mpfr_get_prec(step.get()));
+    mpfr_set_ui(power.get(), 10, MPFR_RNDN);
+    if (selection.exponent >= 0) {
+        mpfr_pow_ui(power.get(), power.get(),
+                    static_cast<unsigned long>(selection.exponent),
+                    MPFR_RNDN);
+    } else {
+        mpfr_pow_ui(power.get(), power.get(),
+                    static_cast<unsigned long>(-selection.exponent),
+                    MPFR_RNDN);
+        mpfr_ui_div(power.get(), 1, power.get(), MPFR_RNDN);
+    }
+    mpfr_mul_ui(step.get(), power.get(),
+                static_cast<unsigned long>(selection.multiplier), MPFR_RNDN);
+}
+
+Ticks make_ticks(const BigFloat& minimum, const BigFloat& maximum,
+                 const BigFloat& step) {
     Ticks ticks;
     ticks.step = step;
-    if (!(step > 0.0) || !std::isfinite(step) || !std::isfinite(minimum) ||
-        !std::isfinite(maximum) || !(minimum <= maximum)) {
+    if (!mpfr_number_p(step.get()) || !mpfr_number_p(minimum.get()) ||
+        !mpfr_number_p(maximum.get()) || mpfr_sgn(step.get()) <= 0 ||
+        mpfr_cmp(minimum.get(), maximum.get()) > 0) {
         return ticks;
     }
-    const double first = std::ceil(minimum / step) * step;
-    if (!std::isfinite(first)) {
+
+    const mpfr_prec_t precision = mpfr_get_prec(minimum.get());
+    BigFloat ratio(precision);
+    BigFloat first(precision);
+    mpfr_div(ratio.get(), minimum.get(), step.get(), MPFR_RNDN);
+    mpfr_ceil(ratio.get(), ratio.get());
+    mpfr_mul(first.get(), ratio.get(), step.get(), MPFR_RNDN);
+    // Multiplication rounding could leave the first tick just below the
+    // edge; advance it so every generated tick is inside the view.
+    if (mpfr_cmp(first.get(), minimum.get()) < 0) {
+        mpfr_add(first.get(), first.get(), step.get(), MPFR_RNDN);
+    }
+    mpfr_sub(ratio.get(), maximum.get(), first.get(), MPFR_RNDN);
+    if (mpfr_sgn(ratio.get()) < 0) {
         return ticks;
     }
-    const double count = std::floor((maximum - first) / step) + 1.0;
-    if (!(count > 0.0) || !std::isfinite(count)) {
-        return ticks;
+    mpfr_div(ratio.get(), ratio.get(), step.get(), MPFR_RNDN);
+    mpfr_floor(ratio.get(), ratio.get());
+
+    unsigned long last_index = 1023;
+    if (mpfr_fits_ulong_p(ratio.get(), MPFR_RNDN)) {
+        last_index = mpfr_get_ui(ratio.get(), MPFR_RNDN);
+        if (last_index > 1023) {
+            last_index = 1023;
+        }
     }
-    ticks.first = first;
-    ticks.count = static_cast<int>(std::min(count, 1024.0));
+    const std::size_t count = static_cast<std::size_t>(last_index) + 1;
+    ticks.values.reserve(count);
+    BigFloat value(precision);
+    for (std::size_t i = 0; i < count; ++i) {
+        mpfr_mul_ui(value.get(), step.get(), static_cast<unsigned long>(i),
+                    MPFR_RNDN);
+        mpfr_add(value.get(), first.get(), value.get(), MPFR_RNDN);
+        ticks.values.push_back(value);
+    }
     return ticks;
 }
 
@@ -665,16 +836,23 @@ int mandelbrot_iterations_for_scale(double scale) {
                       kMandelbrotMinIterations, kMandelbrotMaxIterations);
 }
 
-void format_tick_label(double value, double center, double step,
-                       char* buffer, std::size_t size) {
-    double offset = value - center;
-    if (std::fabs(offset) < step * 1e-9) {
-        offset = 0.0;
+void format_tick_label(const BigFloat& value, const BigFloat& center,
+                       const BigFloat& step, char* buffer,
+                       std::size_t size) {
+    const mpfr_prec_t precision = mpfr_get_prec(value.get());
+    BigFloat offset(precision);
+    BigFloat tolerance(precision);
+    mpfr_sub(offset.get(), value.get(), center.get(), MPFR_RNDN);
+    mpfr_mul_d(tolerance.get(), step.get(), 1e-9, MPFR_RNDN);
+    mpfr_abs(tolerance.get(), tolerance.get(), MPFR_RNDN);
+    if (mpfr_cmpabs(offset.get(), tolerance.get()) < 0) {
+        mpfr_set_zero(offset.get(), 0);
     }
-    if (offset > 0.0) {
-        std::snprintf(buffer, size, "+%.3g", offset);
+    const double value_offset = mpfr_get_d(offset.get(), MPFR_RNDN);
+    if (value_offset > 0.0) {
+        std::snprintf(buffer, size, "+%.3g", value_offset);
     } else {
-        std::snprintf(buffer, size, "%.3g", offset);
+        std::snprintf(buffer, size, "%.3g", value_offset);
     }
 }
 
@@ -780,6 +958,11 @@ public:
         infer_options_ = options;
     }
 
+    void set_initial_precision(mandelbrot::Precision precision) {
+        precision_ = precision;
+        mandelbrot_.valid = false;
+    }
+
     int handle(int event) override {
         switch (event) {
         case FL_ENTER:
@@ -823,7 +1006,7 @@ public:
             return 0;
 
         case FL_DRAG:
-            if (dragging_ && view_.scale > 0.0 && std::isfinite(view_.scale)) {
+            if (dragging_ && view_scale_valid()) {
                 const int px = Fl::event_x();
                 const int py = Fl::event_y();
                 const int dx = px - last_x_;
@@ -831,18 +1014,8 @@ public:
                 last_x_ = px;
                 last_y_ = py;
 
-                const View old_view = view_;
-                const double new_center_x =
-                    view_.center_x - static_cast<double>(dx) / view_.scale;
-                const double new_center_y =
-                    view_.center_y + static_cast<double>(dy) / view_.scale;
-                if (std::isfinite(new_center_x) &&
-                    std::isfinite(new_center_y)) {
-                    view_.center_x = new_center_x;
-                    view_.center_y = new_center_y;
-                } else {
-                    view_ = old_view;
-                }
+                pan_by_pixels(-static_cast<double>(dx),
+                              static_cast<double>(dy));
                 remember_mouse(px, py);
                 redraw();
                 return 1;
@@ -942,50 +1115,139 @@ private:
     void update_hover(int px, int py) {
         const Rect plot = plot_rect();
         if (mouse_x_ < 0 || mouse_y_ < 0 || !plot.contains(px, py) ||
-            !(view_.scale > 0.0) || !std::isfinite(view_.scale)) {
+            !view_scale_valid()) {
             hover_valid_ = false;
             return;
         }
         const double center_x = plot.x + plot.w * 0.5;
         const double center_y = plot.y + plot.h * 0.5;
-        hover_x_ = view_.center_x + (px - center_x) / view_.scale;
-        hover_y_ = view_.center_y + (center_y - py) / view_.scale;
-        hover_valid_ = std::isfinite(hover_x_) && std::isfinite(hover_y_);
+        BigFloat world_x(kViewPrecisionBits);
+        BigFloat world_y(kViewPrecisionBits);
+        BigFloat offset(kViewPrecisionBits);
+        mpfr_set_d(offset.get(), px - center_x, MPFR_RNDN);
+        mpfr_div(offset.get(), offset.get(), view_.scale.get(), MPFR_RNDN);
+        mpfr_add(world_x.get(), view_.center_x.get(), offset.get(),
+                 MPFR_RNDN);
+        mpfr_set_d(offset.get(), center_y - py, MPFR_RNDN);
+        mpfr_div(offset.get(), offset.get(), view_.scale.get(), MPFR_RNDN);
+        mpfr_add(world_y.get(), view_.center_y.get(), offset.get(),
+                 MPFR_RNDN);
+        hover_x_ = world_x;
+        hover_y_ = world_y;
+        hover_valid_ = mpfr_number_p(hover_x_.get()) &&
+                       mpfr_number_p(hover_y_.get());
+    }
+
+    bool view_scale_valid() const {
+        return mpfr_number_p(view_.scale.get()) &&
+               mpfr_sgn(view_.scale.get()) > 0;
+    }
+
+    int view_display_digits(int max_digits) const {
+        int digits = 17;
+        const double scale_value =
+            mpfr_get_d(view_.scale.get(), MPFR_RNDN);
+        if (std::isfinite(scale_value) && scale_value > 0.0) {
+            const double needed =
+                std::ceil(std::log10(scale_value)) + 3.0;
+            if (needed > digits) {
+                digits = std::min(max_digits, static_cast<int>(needed));
+            }
+        }
+        return digits;
+    }
+
+    double screen_x(const BigFloat& world_x, const Rect& plot) const {
+        BigFloat offset(kViewPrecisionBits);
+        mpfr_sub(offset.get(), world_x.get(), view_.center_x.get(),
+                 MPFR_RNDN);
+        mpfr_mul(offset.get(), offset.get(), view_.scale.get(), MPFR_RNDN);
+        return plot.x + plot.w * 0.5 +
+               mpfr_get_d(offset.get(), MPFR_RNDN);
     }
 
     double screen_x(double world_x, const Rect& plot) const {
-        return plot.x + plot.w * 0.5 +
-               (world_x - view_.center_x) * view_.scale;
+        BigFloat value(kViewPrecisionBits);
+        mpfr_set_d(value.get(), world_x, MPFR_RNDN);
+        return screen_x(value, plot);
+    }
+
+    double screen_y(const BigFloat& world_y, const Rect& plot) const {
+        BigFloat offset(kViewPrecisionBits);
+        mpfr_sub(offset.get(), view_.center_y.get(), world_y.get(),
+                 MPFR_RNDN);
+        mpfr_mul(offset.get(), offset.get(), view_.scale.get(), MPFR_RNDN);
+        return plot.y + plot.h * 0.5 +
+               mpfr_get_d(offset.get(), MPFR_RNDN);
     }
 
     double screen_y(double world_y, const Rect& plot) const {
-        return plot.y + plot.h * 0.5 +
-               (view_.center_y - world_y) * view_.scale;
+        BigFloat value(kViewPrecisionBits);
+        mpfr_set_d(value.get(), world_y, MPFR_RNDN);
+        return screen_y(value, plot);
+    }
+
+    bool visible_world_rect_big(const Rect& plot, WorldRect& rect) const {
+        if (!view_scale_valid() || plot.w <= 0 || plot.h <= 0) {
+            return false;
+        }
+        BigFloat half_width(kViewPrecisionBits);
+        BigFloat half_height(kViewPrecisionBits);
+        mpfr_set_d(half_width.get(), plot.w * 0.5, MPFR_RNDN);
+        mpfr_div(half_width.get(), half_width.get(), view_.scale.get(),
+                 MPFR_RNDN);
+        mpfr_set_d(half_height.get(), plot.h * 0.5, MPFR_RNDN);
+        mpfr_div(half_height.get(), half_height.get(), view_.scale.get(),
+                 MPFR_RNDN);
+        mpfr_sub(rect.x_min.get(), view_.center_x.get(), half_width.get(),
+                 MPFR_RNDN);
+        mpfr_add(rect.x_max.get(), view_.center_x.get(), half_width.get(),
+                 MPFR_RNDN);
+        mpfr_sub(rect.y_min.get(), view_.center_y.get(), half_height.get(),
+                 MPFR_RNDN);
+        mpfr_add(rect.y_max.get(), view_.center_y.get(), half_height.get(),
+                 MPFR_RNDN);
+        return mpfr_number_p(rect.x_min.get()) &&
+               mpfr_number_p(rect.x_max.get()) &&
+               mpfr_number_p(rect.y_min.get()) &&
+               mpfr_number_p(rect.y_max.get());
     }
 
     bool visible_world_rect(const Rect& plot, double& x0, double& x1,
                             double& y0, double& y1) const {
-        if (!(view_.scale > 0.0) || !std::isfinite(view_.scale) ||
-            plot.w <= 0 || plot.h <= 0) {
+        WorldRect rect;
+        if (!visible_world_rect_big(plot, rect)) {
             return false;
         }
-        const double half_width = plot.w * 0.5 / view_.scale;
-        const double half_height = plot.h * 0.5 / view_.scale;
-        x0 = view_.center_x - half_width;
-        x1 = view_.center_x + half_width;
-        y0 = view_.center_y - half_height;
-        y1 = view_.center_y + half_height;
+        x0 = mpfr_get_d(rect.x_min.get(), MPFR_RNDN);
+        x1 = mpfr_get_d(rect.x_max.get(), MPFR_RNDN);
+        y0 = mpfr_get_d(rect.y_min.get(), MPFR_RNDN);
+        y1 = mpfr_get_d(rect.y_max.get(), MPFR_RNDN);
         return std::isfinite(x0) && std::isfinite(x1) &&
                std::isfinite(y0) && std::isfinite(y1);
     }
 
+    void cycle_precision(int direction) {
+        const mandelbrot::Precision next =
+            direction < 0 ? mandelbrot::previous_precision(precision_)
+                          : mandelbrot::next_precision(precision_);
+        if (next == precision_) {
+            return;
+        }
+        precision_ = next;
+        // The cached image was computed with the old precision.
+        mandelbrot_.valid = false;
+        if (show_mandelbrot_) {
+            recompute_mandelbrot();
+        }
+        update_hover(mouse_x_, mouse_y_);
+        redraw();
+    }
+
     bool recompute_mandelbrot() {
         const Rect plot = plot_rect();
-        double x_min = 0.0;
-        double x_max = 0.0;
-        double y_min = 0.0;
-        double y_max = 0.0;
-        if (!visible_world_rect(plot, x_min, x_max, y_min, y_max)) {
+        WorldRect relative;
+        if (!visible_world_rect_big(plot, relative)) {
             mandelbrot_.valid = false;
             return false;
         }
@@ -993,17 +1255,97 @@ private:
         mandelbrot::RenderRequest request;
         request.width = plot.w;
         request.height = plot.h;
+        request.precision = precision_;
         // Trajectory coordinates are relative to the selected endpoint after
         // C, while the Mandelbrot set always lives in the original absolute
         // coordinate system.  Recover those absolute coordinates before
-        // sampling the escape field.
-        request.left = x_min + origin_offset_x_;
-        request.top = y_max + origin_offset_y_;
+        // sampling the escape field.  Everything here stays in MPFR until
+        // the request fields are filled.
+        BigFloat origin_x(kViewPrecisionBits);
+        BigFloat origin_y(kViewPrecisionBits);
+        if (origin_set_) {
+            if (mpfr_set_str(origin_x.get(), origin_x_text_.c_str(), 10,
+                             MPFR_RNDN) != 0) {
+                mpfr_set_d(origin_x.get(), origin_offset_x_, MPFR_RNDN);
+            }
+            if (mpfr_set_str(origin_y.get(), origin_y_text_.c_str(), 10,
+                             MPFR_RNDN) != 0) {
+                mpfr_set_d(origin_y.get(), origin_offset_y_, MPFR_RNDN);
+            }
+        } else {
+            mpfr_set_ui(origin_x.get(), 0, MPFR_RNDN);
+            mpfr_set_ui(origin_y.get(), 0, MPFR_RNDN);
+        }
+
+        BigFloat absolute_left(kViewPrecisionBits);
+        BigFloat absolute_top(kViewPrecisionBits);
+        BigFloat span_x(kViewPrecisionBits);
+        BigFloat span_y(kViewPrecisionBits);
+        BigFloat column_step(kViewPrecisionBits);
+        BigFloat row_step(kViewPrecisionBits);
+        mpfr_add(absolute_left.get(), origin_x.get(), relative.x_min.get(),
+                 MPFR_RNDN);
+        mpfr_add(absolute_top.get(), origin_y.get(), relative.y_max.get(),
+                 MPFR_RNDN);
+        mpfr_sub(span_x.get(), relative.x_max.get(), relative.x_min.get(),
+                 MPFR_RNDN);
+        mpfr_sub(span_y.get(), relative.y_max.get(), relative.y_min.get(),
+                 MPFR_RNDN);
+        mpfr_div_ui(column_step.get(), span_x.get(),
+                    static_cast<unsigned long>(plot.w), MPFR_RNDN);
+        mpfr_div_ui(row_step.get(), span_y.get(),
+                    static_cast<unsigned long>(plot.h), MPFR_RNDN);
+
+        request.left = mpfr_get_d(absolute_left.get(), MPFR_RNDN);
+        request.top = mpfr_get_d(absolute_top.get(), MPFR_RNDN);
         request.pixel_width =
-            (x_max - x_min) / static_cast<double>(plot.w);
+            mpfr_get_d(column_step.get(), MPFR_RNDN);
         request.pixel_height =
-            (y_max - y_min) / static_cast<double>(plot.h);
-        request.max_iterations = mandelbrot_iterations_for_scale(view_.scale);
+            mpfr_get_d(row_step.get(), MPFR_RNDN);
+        request.max_iterations = mandelbrot_iterations_for_scale(
+            mpfr_get_d(view_.scale.get(), MPFR_RNDN));
+
+        if (mandelbrot::precision_is_arbitrary(precision_)) {
+            const mpfr_prec_t precision =
+                static_cast<mpfr_prec_t>(
+                    mandelbrot::precision_bits(precision_));
+            BigFloat relative_left(precision);
+            BigFloat relative_right(precision);
+            BigFloat relative_bottom(precision);
+            BigFloat relative_top(precision);
+            BigFloat origin_left(precision);
+            BigFloat origin_top(precision);
+            BigFloat absolute_left(precision);
+            BigFloat absolute_top(precision);
+            BigFloat column_step(precision);
+            BigFloat row_step(precision);
+            BigFloat span(precision);
+            mpfr_set(relative_left.get(), relative.x_min.get(), MPFR_RNDN);
+            mpfr_set(relative_right.get(), relative.x_max.get(), MPFR_RNDN);
+            mpfr_set(relative_bottom.get(), relative.y_min.get(), MPFR_RNDN);
+            mpfr_set(relative_top.get(), relative.y_max.get(), MPFR_RNDN);
+            mpfr_set(origin_left.get(), origin_x.get(), MPFR_RNDN);
+            mpfr_set(origin_top.get(), origin_y.get(), MPFR_RNDN);
+            mpfr_add(absolute_left.get(), origin_left.get(),
+                     relative_left.get(), MPFR_RNDN);
+            mpfr_add(absolute_top.get(), origin_top.get(),
+                     relative_top.get(), MPFR_RNDN);
+            mpfr_sub(span.get(), relative_right.get(),
+                     relative_left.get(), MPFR_RNDN);
+            mpfr_div_ui(column_step.get(), span.get(),
+                        static_cast<unsigned long>(plot.w), MPFR_RNDN);
+            mpfr_sub(span.get(), relative_top.get(),
+                     relative_bottom.get(), MPFR_RNDN);
+            mpfr_div_ui(row_step.get(), span.get(),
+                        static_cast<unsigned long>(plot.h), MPFR_RNDN);
+
+            request.left_text = format_mpfr_decimal(absolute_left.get());
+            request.top_text = format_mpfr_decimal(absolute_top.get());
+            request.pixel_width_text =
+                format_mpfr_decimal(column_step.get());
+            request.pixel_height_text =
+                format_mpfr_decimal(row_step.get());
+        }
 
         const auto started = std::chrono::steady_clock::now();
         const mandelbrot::EscapeField field =
@@ -1022,12 +1364,13 @@ private:
         mandelbrot_.width = plot.w;
         mandelbrot_.height = plot.h;
         mandelbrot_.pixels = std::move(pixels);
-        mandelbrot_.left = x_min;
-        mandelbrot_.right = x_max;
-        mandelbrot_.top = y_max;
-        mandelbrot_.bottom = y_min;
+        mandelbrot_.left = relative.x_min;
+        mandelbrot_.right = relative.x_max;
+        mandelbrot_.top = relative.y_max;
+        mandelbrot_.bottom = relative.y_min;
         mandelbrot_.max_iterations = request.max_iterations;
         mandelbrot_.used_cuda = field.used_cuda;
+        mandelbrot_.precision = precision_;
         mandelbrot_.render_ms =
             std::chrono::duration<double, std::milli>(finished - started)
                 .count();
@@ -1208,9 +1551,7 @@ private:
         if (!(scale > 0.0) || !std::isfinite(scale)) {
             scale = 1.0;
         }
-        view_.center_x = center_x;
-        view_.center_y = center_y;
-        view_.scale = std::clamp(scale, kMinScale, kMaxScale);
+        view_.set(center_x, center_y, std::clamp(scale, kMinScale, kMaxScale));
         hover_valid_ = false;
     }
 
@@ -1236,8 +1577,8 @@ private:
 
         BigFloat view_center_x(precision);
         BigFloat view_center_y(precision);
-        mpfr_set_d(view_center_x.get(), view_.center_x, MPFR_RNDN);
-        mpfr_set_d(view_center_y.get(), view_.center_y, MPFR_RNDN);
+        mpfr_set(view_center_x.get(), view_.center_x.get(), MPFR_RNDN);
+        mpfr_set(view_center_y.get(), view_.center_y.get(), MPFR_RNDN);
 
         BigFloat endpoint_x(precision);
         BigFloat endpoint_y(precision);
@@ -1340,8 +1681,8 @@ private:
         origin_y_text_ = new_origin_y;
         origin_offset_x_ = mpfr_get_d(current_origin_x.get(), MPFR_RNDN);
         origin_offset_y_ = mpfr_get_d(current_origin_y.get(), MPFR_RNDN);
-        view_.center_x = 0.0;
-        view_.center_y = 0.0;
+        mpfr_set_ui(view_.center_x.get(), 0, MPFR_RNDN);
+        mpfr_set_ui(view_.center_y.get(), 0, MPFR_RNDN);
         hover_valid_ = false;
         return true;
     }
@@ -1351,38 +1692,92 @@ private:
     // inferred landing marker is not clipped by the border.
     bool include_world_point(double x, double y) {
         const Rect plot = plot_rect();
-        double x0 = 0.0;
-        double x1 = 0.0;
-        double y0 = 0.0;
-        double y1 = 0.0;
-        if (!visible_world_rect(plot, x0, x1, y0, y1) ||
-            !std::isfinite(x) || !std::isfinite(y)) {
+        if (plot.w <= 0 || plot.h <= 0 || !std::isfinite(x) ||
+            !std::isfinite(y)) {
             return false;
         }
-        if (x >= x0 && x <= x1 && y >= y0 && y <= y1) {
+        WorldRect rect;
+        if (!visible_world_rect_big(plot, rect)) {
+            return false;
+        }
+        BigFloat point_x(kViewPrecisionBits);
+        BigFloat point_y(kViewPrecisionBits);
+        mpfr_set_d(point_x.get(), x, MPFR_RNDN);
+        mpfr_set_d(point_y.get(), y, MPFR_RNDN);
+        if (mpfr_cmp(point_x.get(), rect.x_min.get()) >= 0 &&
+            mpfr_cmp(point_x.get(), rect.x_max.get()) <= 0 &&
+            mpfr_cmp(point_y.get(), rect.y_min.get()) >= 0 &&
+            mpfr_cmp(point_y.get(), rect.y_max.get()) <= 0) {
             return true;
         }
-        const double margin_x = (x1 - x0) * 0.08;
-        const double margin_y = (y1 - y0) * 0.08;
-        const double new_x0 = std::min(x0, x - margin_x);
-        const double new_x1 = std::max(x1, x + margin_x);
-        const double new_y0 = std::min(y0, y - margin_y);
-        const double new_y1 = std::max(y1, y + margin_y);
-        const double span_x = new_x1 - new_x0;
-        const double span_y = new_y1 - new_y0;
-        if (!(span_x > 0.0) || !(span_y > 0.0) || plot.w <= 0 ||
-            plot.h <= 0) {
+
+        BigFloat margin_x(kViewPrecisionBits);
+        BigFloat margin_y(kViewPrecisionBits);
+        BigFloat new_x_min(kViewPrecisionBits);
+        BigFloat new_x_max(kViewPrecisionBits);
+        BigFloat new_y_min(kViewPrecisionBits);
+        BigFloat new_y_max(kViewPrecisionBits);
+        BigFloat candidate(kViewPrecisionBits);
+        mpfr_sub(margin_x.get(), rect.x_max.get(), rect.x_min.get(),
+                 MPFR_RNDN);
+        mpfr_mul_d(margin_x.get(), margin_x.get(), 0.08, MPFR_RNDN);
+        mpfr_sub(margin_y.get(), rect.y_max.get(), rect.y_min.get(),
+                 MPFR_RNDN);
+        mpfr_mul_d(margin_y.get(), margin_y.get(), 0.08, MPFR_RNDN);
+
+        mpfr_sub(candidate.get(), point_x.get(), margin_x.get(), MPFR_RNDN);
+        mpfr_min(new_x_min.get(), rect.x_min.get(), candidate.get(),
+                 MPFR_RNDN);
+        mpfr_add(candidate.get(), point_x.get(), margin_x.get(), MPFR_RNDN);
+        mpfr_max(new_x_max.get(), rect.x_max.get(), candidate.get(),
+                 MPFR_RNDN);
+        mpfr_sub(candidate.get(), point_y.get(), margin_y.get(), MPFR_RNDN);
+        mpfr_min(new_y_min.get(), rect.y_min.get(), candidate.get(),
+                 MPFR_RNDN);
+        mpfr_add(candidate.get(), point_y.get(), margin_y.get(), MPFR_RNDN);
+        mpfr_max(new_y_max.get(), rect.y_max.get(), candidate.get(),
+                 MPFR_RNDN);
+
+        BigFloat span_x(kViewPrecisionBits);
+        BigFloat span_y(kViewPrecisionBits);
+        mpfr_sub(span_x.get(), new_x_max.get(), new_x_min.get(), MPFR_RNDN);
+        mpfr_sub(span_y.get(), new_y_max.get(), new_y_min.get(), MPFR_RNDN);
+        if (mpfr_sgn(span_x.get()) <= 0 || mpfr_sgn(span_y.get()) <= 0) {
             return false;
         }
-        const double scale =
-            std::min(static_cast<double>(plot.w) / span_x,
-                     static_cast<double>(plot.h) / span_y);
-        if (!(scale > 0.0) || !std::isfinite(scale)) {
+        BigFloat scale_x(kViewPrecisionBits);
+        BigFloat scale_y(kViewPrecisionBits);
+        BigFloat scale(kViewPrecisionBits);
+        mpfr_set_ui(scale_x.get(), static_cast<unsigned long>(plot.w),
+                    MPFR_RNDN);
+        mpfr_div(scale_x.get(), scale_x.get(), span_x.get(), MPFR_RNDN);
+        mpfr_set_ui(scale_y.get(), static_cast<unsigned long>(plot.h),
+                    MPFR_RNDN);
+        mpfr_div(scale_y.get(), scale_y.get(), span_y.get(), MPFR_RNDN);
+        mpfr_min(scale.get(), scale_x.get(), scale_y.get(), MPFR_RNDN);
+        if (mpfr_cmp_d(scale.get(), kMinScale) < 0) {
+            mpfr_set_d(scale.get(), kMinScale, MPFR_RNDN);
+        } else if (mpfr_cmp_d(scale.get(), kMaxScale) > 0) {
+            mpfr_set_d(scale.get(), kMaxScale, MPFR_RNDN);
+        }
+        if (!mpfr_number_p(scale.get()) || mpfr_sgn(scale.get()) <= 0) {
             return false;
         }
-        view_.center_x = 0.5 * (new_x0 + new_x1);
-        view_.center_y = 0.5 * (new_y0 + new_y1);
-        view_.scale = std::clamp(scale, kMinScale, kMaxScale);
+        BigFloat center_x(kViewPrecisionBits);
+        BigFloat center_y(kViewPrecisionBits);
+        mpfr_add(center_x.get(), new_x_min.get(), new_x_max.get(),
+                 MPFR_RNDN);
+        mpfr_div_2ui(center_x.get(), center_x.get(), 1, MPFR_RNDN);
+        mpfr_add(center_y.get(), new_y_min.get(), new_y_max.get(),
+                 MPFR_RNDN);
+        mpfr_div_2ui(center_y.get(), center_y.get(), 1, MPFR_RNDN);
+        if (!mpfr_number_p(center_x.get()) ||
+            !mpfr_number_p(center_y.get())) {
+            return false;
+        }
+        view_.center_x = center_x;
+        view_.center_y = center_y;
+        view_.scale = scale;
         hover_valid_ = false;
         recompute_mandelbrot();
         return true;
@@ -1390,32 +1785,53 @@ private:
 
     void zoom_at(int px, int py, double factor) {
         if (!(factor > 0.0) || !std::isfinite(factor) ||
-            !(view_.scale > 0.0) || !std::isfinite(view_.scale)) {
+            !view_scale_valid()) {
             return;
         }
 
         const Rect plot = plot_rect();
         const double center_x = plot.x + plot.w * 0.5;
         const double center_y = plot.y + plot.h * 0.5;
-        const double world_x =
-            view_.center_x + (px - center_x) / view_.scale;
-        const double world_y =
-            view_.center_y + (center_y - py) / view_.scale;
+        BigFloat offset(kViewPrecisionBits);
+        BigFloat world_x(kViewPrecisionBits);
+        BigFloat world_y(kViewPrecisionBits);
+        BigFloat new_scale(kViewPrecisionBits);
+        mpfr_set_d(offset.get(), px - center_x, MPFR_RNDN);
+        mpfr_div(offset.get(), offset.get(), view_.scale.get(), MPFR_RNDN);
+        mpfr_add(world_x.get(), view_.center_x.get(), offset.get(),
+                 MPFR_RNDN);
+        mpfr_set_d(offset.get(), center_y - py, MPFR_RNDN);
+        mpfr_div(offset.get(), offset.get(), view_.scale.get(), MPFR_RNDN);
+        mpfr_add(world_y.get(), view_.center_y.get(), offset.get(),
+                 MPFR_RNDN);
 
-        double new_scale = view_.scale * factor;
-        if (!std::isfinite(new_scale)) {
-            new_scale = factor > 1.0 ? kMaxScale : kMinScale;
+        mpfr_mul_d(new_scale.get(), view_.scale.get(), factor, MPFR_RNDN);
+        if (!mpfr_number_p(new_scale.get())) {
+            mpfr_set_d(new_scale.get(), factor > 1.0 ? kMaxScale : kMinScale,
+                       MPFR_RNDN);
         }
-        new_scale = std::clamp(new_scale, kMinScale, kMaxScale);
-        if (!(new_scale > 0.0) || !std::isfinite(new_scale)) {
+        if (mpfr_cmp_d(new_scale.get(), kMinScale) < 0) {
+            mpfr_set_d(new_scale.get(), kMinScale, MPFR_RNDN);
+        } else if (mpfr_cmp_d(new_scale.get(), kMaxScale) > 0) {
+            mpfr_set_d(new_scale.get(), kMaxScale, MPFR_RNDN);
+        }
+        if (!mpfr_number_p(new_scale.get()) ||
+            mpfr_sgn(new_scale.get()) <= 0) {
             return;
         }
 
-        const double new_center_x =
-            world_x - (px - center_x) / new_scale;
-        const double new_center_y =
-            world_y - (center_y - py) / new_scale;
-        if (!std::isfinite(new_center_x) || !std::isfinite(new_center_y)) {
+        BigFloat new_center_x(kViewPrecisionBits);
+        BigFloat new_center_y(kViewPrecisionBits);
+        mpfr_set_d(offset.get(), px - center_x, MPFR_RNDN);
+        mpfr_div(offset.get(), offset.get(), new_scale.get(), MPFR_RNDN);
+        mpfr_sub(new_center_x.get(), world_x.get(), offset.get(),
+                 MPFR_RNDN);
+        mpfr_set_d(offset.get(), center_y - py, MPFR_RNDN);
+        mpfr_div(offset.get(), offset.get(), new_scale.get(), MPFR_RNDN);
+        mpfr_sub(new_center_y.get(), world_y.get(), offset.get(),
+                 MPFR_RNDN);
+        if (!mpfr_number_p(new_center_x.get()) ||
+            !mpfr_number_p(new_center_y.get())) {
             return;
         }
         view_.center_x = new_center_x;
@@ -1423,10 +1839,24 @@ private:
         view_.scale = new_scale;
     }
 
-    void pan_world(double dx, double dy) {
-        const double new_center_x = view_.center_x + dx;
-        const double new_center_y = view_.center_y + dy;
-        if (std::isfinite(new_center_x) && std::isfinite(new_center_y)) {
+    // Move the view by a number of screen pixels.
+    void pan_by_pixels(double dx, double dy) {
+        if (!view_scale_valid()) {
+            return;
+        }
+        BigFloat delta(kViewPrecisionBits);
+        BigFloat new_center_x(kViewPrecisionBits);
+        BigFloat new_center_y(kViewPrecisionBits);
+        mpfr_set_d(delta.get(), dx, MPFR_RNDN);
+        mpfr_div(delta.get(), delta.get(), view_.scale.get(), MPFR_RNDN);
+        mpfr_add(new_center_x.get(), view_.center_x.get(), delta.get(),
+                 MPFR_RNDN);
+        mpfr_set_d(delta.get(), dy, MPFR_RNDN);
+        mpfr_div(delta.get(), delta.get(), view_.scale.get(), MPFR_RNDN);
+        mpfr_add(new_center_y.get(), view_.center_y.get(), delta.get(),
+                 MPFR_RNDN);
+        if (mpfr_number_p(new_center_x.get()) &&
+            mpfr_number_p(new_center_y.get())) {
             view_.center_x = new_center_x;
             view_.center_y = new_center_y;
         }
@@ -1597,6 +2027,11 @@ private:
             redraw();
             return 1;
 
+        case 'p':
+        case 'P':
+            cycle_precision((Fl::event_state() & FL_SHIFT) != 0 ? -1 : 1);
+            return 1;
+
         case FL_F + 5:
             recompute_mandelbrot();
             update_hover(mouse_x_, mouse_y_);
@@ -1638,25 +2073,25 @@ private:
             return 1;
 
         case FL_Left:
-            pan_world(-plot.w * 0.1 / view_.scale, 0.0);
+            pan_by_pixels(-plot.w * 0.1, 0.0);
             update_hover(mouse_x_, mouse_y_);
             redraw();
             return 1;
 
         case FL_Right:
-            pan_world(plot.w * 0.1 / view_.scale, 0.0);
+            pan_by_pixels(plot.w * 0.1, 0.0);
             update_hover(mouse_x_, mouse_y_);
             redraw();
             return 1;
 
         case FL_Up:
-            pan_world(0.0, plot.h * 0.1 / view_.scale);
+            pan_by_pixels(0.0, plot.h * 0.1);
             update_hover(mouse_x_, mouse_y_);
             redraw();
             return 1;
 
         case FL_Down:
-            pan_world(0.0, -plot.h * 0.1 / view_.scale);
+            pan_by_pixels(0.0, -plot.h * 0.1);
             update_hover(mouse_x_, mouse_y_);
             redraw();
             return 1;
@@ -1704,21 +2139,20 @@ private:
     }
 
     void draw_grid(const Rect& plot) const {
-        double x_min = 0.0;
-        double x_max = 0.0;
-        double y_min = 0.0;
-        double y_max = 0.0;
-        if (!visible_world_rect(plot, x_min, x_max, y_min, y_max)) {
+        WorldRect rect;
+        if (!visible_world_rect_big(plot, rect)) {
             return;
         }
 
-        const double step = nice_step(90.0 / view_.scale);
-        const Ticks x_ticks = make_ticks(x_min, x_max, step);
-        const Ticks y_ticks = make_ticks(y_min, y_max, step);
+        const NiceStep selection = select_nice_step(
+            90.0 / mpfr_get_d(view_.scale.get(), MPFR_RNDN));
+        BigFloat step(kViewPrecisionBits);
+        make_nice_step(selection, step);
+        const Ticks x_ticks = make_ticks(rect.x_min, rect.x_max, step);
+        const Ticks y_ticks = make_ticks(rect.y_min, rect.y_max, step);
 
         fl_color(grid_color());
-        for (int i = 0; i < x_ticks.count; ++i) {
-            const double value = x_ticks.first + i * x_ticks.step;
+        for (const BigFloat& value : x_ticks.values) {
             const double sx = screen_x(value, plot);
             if (!std::isfinite(sx)) {
                 continue;
@@ -1729,8 +2163,7 @@ private:
             }
             fl_line(px, plot.y, px, plot.y + plot.h - 1);
         }
-        for (int i = 0; i < y_ticks.count; ++i) {
-            const double value = y_ticks.first + i * y_ticks.step;
+        for (const BigFloat& value : y_ticks.values) {
             const double sy = screen_y(value, plot);
             if (!std::isfinite(sy)) {
                 continue;
@@ -1743,7 +2176,8 @@ private:
         }
 
         fl_color(axis_color());
-        if (x_min <= 0.0 && 0.0 <= x_max) {
+        if (mpfr_cmp_ui(rect.x_min.get(), 0) <= 0 &&
+            mpfr_cmp_ui(rect.x_max.get(), 0) >= 0) {
             const double sx = screen_x(0.0, plot);
             if (std::isfinite(sx)) {
                 const int px = static_cast<int>(std::lround(sx));
@@ -1752,7 +2186,8 @@ private:
                 }
             }
         }
-        if (y_min <= 0.0 && 0.0 <= y_max) {
+        if (mpfr_cmp_ui(rect.y_min.get(), 0) <= 0 &&
+            mpfr_cmp_ui(rect.y_max.get(), 0) >= 0) {
             const double sy = screen_y(0.0, plot);
             if (std::isfinite(sy)) {
                 const int py = static_cast<int>(std::lround(sy));
@@ -2133,10 +2568,11 @@ private:
         const int max_text_width = panel_limit - 2 * padding;
 
         fl_font(FL_HELVETICA, 11);
-        char re_buffer[64];
-        char im_buffer[64];
-        std::snprintf(re_buffer, sizeof(re_buffer), "%.17g", view_.center_x);
-        std::snprintf(im_buffer, sizeof(im_buffer), "%.17g", view_.center_y);
+        const int display_digits = view_display_digits(60);
+        const std::string re_text =
+            format_mpfr_general(view_.center_x.get(), display_digits);
+        const std::string im_text =
+            format_mpfr_general(view_.center_y.get(), display_digits);
 
         std::vector<std::string> lines;
         lines.push_back(truncate_text(
@@ -2144,9 +2580,9 @@ private:
                         : "Center (ticks are offsets):",
             max_text_width));
         lines.push_back(
-            truncate_text(std::string("re = ") + re_buffer, max_text_width));
+            truncate_text(std::string("re = ") + re_text, max_text_width));
         lines.push_back(
-            truncate_text(std::string("im = ") + im_buffer, max_text_width));
+            truncate_text(std::string("im = ") + im_text, max_text_width));
 
         int text_width = 0;
         for (const std::string& line : lines) {
@@ -2368,22 +2804,21 @@ private:
     }
 
     void draw_ticks(const Rect& plot) const {
-        double x_min = 0.0;
-        double x_max = 0.0;
-        double y_min = 0.0;
-        double y_max = 0.0;
-        if (!visible_world_rect(plot, x_min, x_max, y_min, y_max)) {
+        WorldRect rect;
+        if (!visible_world_rect_big(plot, rect)) {
             return;
         }
 
-        const double step = nice_step(90.0 / view_.scale);
-        const Ticks x_ticks = make_ticks(x_min, x_max, step);
-        const Ticks y_ticks = make_ticks(y_min, y_max, step);
+        const NiceStep selection = select_nice_step(
+            90.0 / mpfr_get_d(view_.scale.get(), MPFR_RNDN));
+        BigFloat step(kViewPrecisionBits);
+        make_nice_step(selection, step);
+        const Ticks x_ticks = make_ticks(rect.x_min, rect.x_max, step);
+        const Ticks y_ticks = make_ticks(rect.y_min, rect.y_max, step);
         fl_font(FL_HELVETICA, 11);
 
         char label[64];
-        for (int i = 0; i < x_ticks.count; ++i) {
-            const double value = x_ticks.first + i * x_ticks.step;
+        for (const BigFloat& value : x_ticks.values) {
             const double sx = screen_x(value, plot);
             if (!std::isfinite(sx)) {
                 continue;
@@ -2396,7 +2831,7 @@ private:
             fl_color(border_color());
             fl_line(px, plot.y + plot.h, px, plot.y + plot.h + 4);
 
-            format_tick_label(value, view_.center_x, step, label,
+            format_tick_label(value, view_.center_x, x_ticks.step, label,
                               sizeof(label));
             int tw = 0;
             int th = 0;
@@ -2408,8 +2843,7 @@ private:
             fl_draw(label, px - tw / 2, plot.y + plot.h + 18);
         }
 
-        for (int i = 0; i < y_ticks.count; ++i) {
-            const double value = y_ticks.first + i * y_ticks.step;
+        for (const BigFloat& value : y_ticks.values) {
             const double sy = screen_y(value, plot);
             if (!std::isfinite(sy)) {
                 continue;
@@ -2422,7 +2856,7 @@ private:
             fl_color(border_color());
             fl_line(plot.x - 4, py, plot.x, py);
 
-            format_tick_label(value, view_.center_y, step, label,
+            format_tick_label(value, view_.center_y, y_ticks.step, label,
                               sizeof(label));
             int tw = 0;
             int th = 0;
@@ -2440,37 +2874,47 @@ private:
         fl_font(FL_HELVETICA, 11);
         fl_color(muted_text_color());
 
-        char status[160];
         const char* cursor_label = origin_set_ ? "Cursor (relative)" : "Cursor";
+        std::string status;
         if (hover_valid_) {
-            std::snprintf(status, sizeof(status),
-                          "%s: re = %.10g, im = %.10g", cursor_label, hover_x_,
-                          hover_y_);
+            const int display_digits = view_display_digits(32);
+            status = std::string(cursor_label) + ": re = " +
+                     format_mpfr_general(hover_x_.get(), display_digits) +
+                     ", im = " +
+                     format_mpfr_general(hover_y_.get(), display_digits);
         } else {
-            std::snprintf(status, sizeof(status),
-                          "%s: move over the plot to read coordinates",
-                          cursor_label);
+            status = std::string(cursor_label) +
+                     ": move over the plot to read coordinates";
         }
-        fl_draw(status, plot.x, h() - 9);
+        fl_draw(status.c_str(), plot.x, h() - 9);
 
         std::string mandelbrot_status;
         if (!show_mandelbrot_) {
             mandelbrot_status = "M-set: hidden (M)";
         } else if (mandelbrot_.valid) {
-            char buffer[128];
+            const bool arbitrary =
+                mandelbrot::precision_is_arbitrary(mandelbrot_.precision);
+            std::string backend =
+                mandelbrot_.used_cuda
+                    ? (arbitrary ? "CUDA fixed " : "CUDA ")
+                    : (arbitrary ? "CPU MPFR " : "CPU ");
+            backend += mandelbrot::precision_name(mandelbrot_.precision);
+            char buffer[192];
             std::snprintf(buffer, sizeof(buffer),
                           "M-set: %s | %d iterations | %.1f ms",
-                          mandelbrot_.used_cuda ? "CUDA" : "CPU",
-                          mandelbrot_.max_iterations,
+                          backend.c_str(), mandelbrot_.max_iterations,
                           mandelbrot_.render_ms);
             mandelbrot_status = buffer;
         } else {
-            mandelbrot_status = "M-set: not computed (F5)";
+            std::string not_computed =
+                std::string("M-set: not computed (F5), precision ") +
+                mandelbrot::precision_name(precision_);
+            mandelbrot_status = not_computed;
         }
 
         int left_width = 0;
         int left_height = 0;
-        fl_measure(status, left_width, left_height, 0);
+        fl_measure(status.c_str(), left_width, left_height, 0);
         int right_width = 0;
         int right_height = 0;
         fl_measure(mandelbrot_status.c_str(), right_width, right_height, 0);
@@ -2491,8 +2935,8 @@ private:
     int last_y_ = 0;
     int mouse_x_ = -1;
     int mouse_y_ = -1;
-    double hover_x_ = 0.0;
-    double hover_y_ = 0.0;
+    BigFloat hover_x_{kViewPrecisionBits};
+    BigFloat hover_y_{kViewPrecisionBits};
     bool origin_set_ = false;
     std::string origin_name_;
     std::string origin_x_text_;
@@ -2501,6 +2945,7 @@ private:
     double origin_offset_y_ = 0.0;
     mpfr_prec_t shift_precision_bits_ = 64;
     bool show_mandelbrot_ = true;
+    mandelbrot::Precision precision_ = mandelbrot::Precision::Double;
     MandelbrotLayer mandelbrot_;
     std::vector<unsigned char> scaled_gray_;
     mandel_infer::InferOptions infer_options_;
@@ -2524,6 +2969,9 @@ void print_usage(std::ostream& output) {
         << "  C                     set origin to the nearest trajectory endpoint\n"
         << "  F5                    recompute the Mandelbrot-set image\n"
         << "  M                     show/hide the Mandelbrot-set image\n"
+        << "  P                     cycle M-set precision: float, double,\n"
+        << "                        256, 512, 1024\n"
+        << "  Shift+P               cycle M-set precision backwards\n"
         << "  F, Home, double-click fit all trajectories\n"
         << "  1                     infer from the shortest-binary angle in view\n"
         << "  2-9                   infer with that exact eventual period\n"
@@ -2538,10 +2986,13 @@ void print_usage(std::ostream& output) {
         << "                         (default 64)\n"
         << "  --infer-samples N      Böttcher-angle scan samples per edge\n"
         << "                         (default 4096)\n"
+        << "  --precision MODE       initial M-set precision: float, double,\n"
+        << "                        256, 512 or 1024 (default double)\n"
         << "\n"
         << "Initial view covers -3 to 3 in both axes (equal aspect).\n"
         << "The Mandelbrot set is drawn behind the trajectories with a\n"
         << "grayscale escape-depth palette; wheel zoom only scales the image.\n"
+        << "Arbitrary precision uses MPFR on the CPU and fixed point on CUDA.\n"
         << "CSV files must have re/im columns (x/y is also accepted).\n";
 }
 
@@ -2551,6 +3002,7 @@ int main(int argc, char** argv) {
     try {
         std::vector<std::filesystem::path> inputs;
         mandel_infer::InferOptions infer_options;
+        mandelbrot::Precision initial_precision = mandelbrot::Precision::Double;
         bool options_enabled = true;
         for (int i = 1; i < argc; ++i) {
             const std::string argument = argv[i];
@@ -2564,13 +3016,34 @@ int main(int argc, char** argv) {
             }
             if (options_enabled &&
                 (argument == "--infer-period" || argument == "--infer-factor" ||
-                 argument == "--infer-samples")) {
+                 argument == "--infer-samples" || argument == "--precision")) {
                 if (i + 1 >= argc) {
                     std::cerr << "mandel-ray-view: option '" << argument
                               << "' requires a value\n";
                     return 1;
                 }
                 const std::string value = argv[++i];
+                if (argument == "--precision") {
+                    const std::string mode = lower_ascii(value);
+                    if (mode == "float") {
+                        initial_precision = mandelbrot::Precision::Float;
+                    } else if (mode == "double") {
+                        initial_precision = mandelbrot::Precision::Double;
+                    } else if (mode == "256") {
+                        initial_precision = mandelbrot::Precision::Bits256;
+                    } else if (mode == "512") {
+                        initial_precision = mandelbrot::Precision::Bits512;
+                    } else if (mode == "1024") {
+                        initial_precision = mandelbrot::Precision::Bits1024;
+                    } else {
+                        std::cerr << "mandel-ray-view: invalid value '" << value
+                                  << "' for " << argument
+                                  << " (expected float, double, 256, 512 or "
+                                     "1024)\n";
+                        return 1;
+                    }
+                    continue;
+                }
                 char* end = nullptr;
                 if (argument == "--infer-factor") {
                     const double parsed = std::strtod(value.c_str(), &end);
@@ -2644,6 +3117,7 @@ int main(int argc, char** argv) {
         Fl_Double_Window window(1100, 760, "Mandelbrot Ray Viewer");
         TrajectoryViewer viewer(0, 0, window.w(), window.h(),
                                 std::move(report.trajectories));
+        viewer.set_initial_precision(initial_precision);
         viewer.set_infer_options(infer_options);
         window.resizable(viewer);
         window.size_range(560, 420);
