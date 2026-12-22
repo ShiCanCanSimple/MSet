@@ -5,6 +5,7 @@
 // rendered, ffmpeg is asked to assemble them into an animated GIF or an MP4.
 
 #include "mandelbrot_render.h"
+#include "mandel_ray_trajectory.h"
 
 #include <mpfr.h>
 
@@ -38,6 +39,8 @@
 namespace {
 
 namespace fs = std::filesystem;
+
+using namespace mandel_trajectory;
 
 // The viewer stores its view in MPFR at this precision; the largest render
 // precision (1024 bits) needs much less.  Keeping the same value lets the
@@ -550,6 +553,8 @@ void sample_keyframes(const std::vector<Keyframe>& keys, double time,
 
 struct Options {
     std::string keyframe_file;
+    std::vector<std::string> trajectory_inputs;
+    bool draw_landing = true;
     std::string output_dir = "mandel-ray-anim-output";
     std::string name;
     int width = 640;
@@ -573,7 +578,7 @@ struct Options {
     bool quiet = false;
 };
 
-const char* kUsage = R"(Usage: mandel-ray-anim [options] <keyframes-file>
+const char* kUsage = R"(Usage: mandel-ray-anim [options] <keyframes-file> [trajectory-or-dir ...]
 
 Render a Mandelbrot-set animation from a keyframe sequence.  Frames are
 written as PNG files and then assembled into an animated GIF or an MP4
@@ -592,6 +597,22 @@ Keyframe file
   (the viewer's initial view).  The animation lasts until the last keyframe
   unless --duration or --frames overrides it; before the first and after the
   last keyframe the first/last keyframe is held.
+
+Trajectories
+  Extra positional arguments and --trajectory options are external-ray
+  trajectory CSV files or directories, accepted exactly like the trajectory
+  viewer: directories are scanned for *.csv files (not recursive), files
+  ending in _landpoin.csv or _landpoint.csv are landing-point files, and each
+  trajectory automatically loads its sibling <name>_landpoin.csv (or
+  <name>_landpoint.csv).  Landing-point files also load their matching
+  trajectory CSV when it exists.  CSV headers need re/im columns (or x/y).
+  Missing or invalid files produce warnings and are skipped; if trajectory
+  inputs are given but none load, the program exits with an error.
+
+  Trajectories are drawn over every frame in the viewer's palette, with a
+  square at each start point and a filled circle at each end point.  Label
+  markers for the landing points (x) are controlled by
+  --landing-points / --no-landing-points (default: drawn when present).
 
 Interpolation
   linear (or polyline): piecewise linear interpolation between keyframes.
@@ -632,6 +653,12 @@ Options
                           resolves the deepest zoom, starting at double)
       --max-iter N        escape iteration limit (default: 0 = automatic,
                           the viewer's log-zoom formula, 256..4096)
+      --trajectory PATH   trajectory CSV file or directory (repeatable;
+                          positional arguments after the keyframes file work
+                          the same way)
+      --landing-points    draw landing-point x markers from sibling
+                          landpoint CSV files (default)
+      --no-landing-points do not draw landing-point markers
       --format F          mp4 | gif | both | frames (default: mp4);
                           'frames' only renders the PNG images
       --crf N             x264 constant rate factor for MP4, 0..51
@@ -808,6 +835,16 @@ Options parse_options(int argc, char** argv) {
                 throw std::runtime_error("max-iter is too large");
             }
             options.max_iterations = static_cast<int>(value);
+        } else if (name == "--trajectory" || name == "--traj") {
+            options.trajectory_inputs.push_back(take_value());
+        } else if (name == "--landing-points" ||
+                   name == "--landing" || name == "--landpoints") {
+            reject_value();
+            options.draw_landing = true;
+        } else if (name == "--no-landing-points" ||
+                   name == "--no-landing" || name == "--no-landpoints") {
+            reject_value();
+            options.draw_landing = false;
         } else if (name == "--format") {
             const std::string value = lowercase(take_value());
             if (value != "mp4" && value != "gif" && value != "both" &&
@@ -840,11 +877,14 @@ Options parse_options(int argc, char** argv) {
         }
     }
 
-    if (positional.size() != 1) {
+    if (positional.empty()) {
         throw std::runtime_error(
-            "expected exactly one keyframes file (use --help for usage)");
+            "expected a keyframes file (use --help for usage)");
     }
     options.keyframe_file = positional.front();
+    for (std::size_t i = 1; i < positional.size(); ++i) {
+        options.trajectory_inputs.push_back(positional[i]);
+    }
     return options;
 }
 
@@ -1096,16 +1136,20 @@ std::uint32_t adler32(const std::vector<unsigned char>& data) {
     return (b << 16) | a;
 }
 
-bool write_png_gray(const fs::path& path, int width, int height,
-                    const std::vector<unsigned char>& pixels,
-                    std::string& error) {
+bool write_png(const fs::path& path, int width, int height, int channels,
+               const std::vector<unsigned char>& pixels, std::string& error) {
+    if (channels != 1 && channels != 3) {
+        error = "unsupported PNG channel count";
+        return false;
+    }
+    const std::size_t row_bytes =
+        static_cast<std::size_t>(width) * static_cast<std::size_t>(channels);
     if (width <= 0 || height <= 0 ||
-        pixels.size() !=
-            static_cast<std::size_t>(width) * static_cast<std::size_t>(height)) {
+        pixels.size() != row_bytes * static_cast<std::size_t>(height)) {
         error = "invalid image dimensions or pixel count";
         return false;
     }
-    const std::size_t row_size = static_cast<std::size_t>(width) + 1;
+    const std::size_t row_size = row_bytes + 1;
     if (static_cast<std::size_t>(height) >
         std::numeric_limits<std::size_t>::max() / row_size) {
         error = "image is too large";
@@ -1120,8 +1164,8 @@ bool write_png_gray(const fs::path& path, int width, int height,
             raw.data() + static_cast<std::size_t>(y) * row_size;
         row[0] = 0;
         std::memcpy(row + 1,
-                    pixels.data() + static_cast<std::size_t>(y) * width,
-                    static_cast<std::size_t>(width));
+                    pixels.data() + static_cast<std::size_t>(y) * row_bytes,
+                    row_bytes);
     }
 
     // A zlib stream made of stored (uncompressed) deflate blocks.  This keeps
@@ -1163,7 +1207,7 @@ bool write_png_gray(const fs::path& path, int width, int height,
     append_u32_be(ihdr, static_cast<std::uint32_t>(width));
     append_u32_be(ihdr, static_cast<std::uint32_t>(height));
     ihdr.push_back(8); // bit depth
-    ihdr.push_back(0); // color type: grayscale
+    ihdr.push_back(channels == 1 ? 0 : 2); // grayscale or RGB
     ihdr.push_back(0); // compression method
     ihdr.push_back(0); // filter method
     ihdr.push_back(0); // interlace method
@@ -1186,6 +1230,334 @@ bool write_png_gray(const fs::path& path, int width, int height,
     return true;
 }
 
+bool write_png_gray(const fs::path& path, int width, int height,
+                    const std::vector<unsigned char>& pixels,
+                    std::string& error) {
+    return write_png(path, width, height, 1, pixels, error);
+}
+
+bool write_png_rgb(const fs::path& path, int width, int height,
+                   const std::vector<unsigned char>& pixels,
+                   std::string& error) {
+    return write_png(path, width, height, 3, pixels, error);
+}
+
+// ---------------------------------------------------------------------------
+// Trajectory overlay
+
+bool clip_segment(double& x0, double& y0, double& x1, double& y1,
+                  double xmin, double ymin, double xmax, double ymax) {
+    const double dx = x1 - x0;
+    const double dy = y1 - y0;
+    double t0 = 0.0;
+    double t1 = 1.0;
+    auto clip_edge = [&](double p, double q) -> bool {
+        if (p == 0.0) {
+            return q >= 0.0;
+        }
+        const double r = q / p;
+        if (p < 0.0) {
+            if (r > t1) {
+                return false;
+            }
+            if (r > t0) {
+                t0 = r;
+            }
+        } else {
+            if (r < t0) {
+                return false;
+            }
+            if (r < t1) {
+                t1 = r;
+            }
+        }
+        return true;
+    };
+    if (!clip_edge(-dx, x0 - xmin) || !clip_edge(dx, xmax - x0) ||
+        !clip_edge(-dy, y0 - ymin) || !clip_edge(dy, ymax - y0)) {
+        return false;
+    }
+    const double nx0 = x0 + t0 * dx;
+    const double ny0 = y0 + t0 * dy;
+    const double nx1 = x0 + t1 * dx;
+    const double ny1 = y0 + t1 * dy;
+    x0 = nx0;
+    y0 = ny0;
+    x1 = nx1;
+    y1 = ny1;
+    return true;
+}
+
+void blend_pixel(std::vector<unsigned char>& pixels, int width, int height,
+                 int x, int y, const Rgb& color, double alpha) {
+    if (x < 0 || y < 0 || x >= width || y >= height || !(alpha > 0.0)) {
+        return;
+    }
+    if (alpha > 1.0) {
+        alpha = 1.0;
+    }
+    const std::size_t offset =
+        (static_cast<std::size_t>(y) * static_cast<std::size_t>(width) +
+         static_cast<std::size_t>(x)) *
+        3;
+    const unsigned char channels[3] = {color.r, color.g, color.b};
+    for (std::size_t c = 0; c < 3; ++c) {
+        const double base = pixels[offset + c];
+        pixels[offset + c] = static_cast<unsigned char>(
+            std::lround(base + (channels[c] - base) * alpha));
+    }
+}
+
+void set_overlay_coordinate(BigFloat& out, const std::string& text,
+                            double fallback) {
+    if (!text.empty() &&
+        mpfr_set_str(out.get(), text.c_str(), 10, MPFR_RNDN) == 0 &&
+        mpfr_number_p(out.get())) {
+        return;
+    }
+    mpfr_set_d(out.get(), fallback, MPFR_RNDN);
+}
+
+// Project a trajectory point with the same full-precision view transform the
+// renderer uses, so overlays stay aligned at deep zooms.  The point text is
+// preferred over its double approximation, which matters for landing-point
+// CSVs that carry hundreds of digits.
+bool project_overlay_point(const Point& point, const BigFloat& left,
+                           const BigFloat& top, const BigFloat& pixel_size,
+                           double& sx, double& sy) {
+    const mpfr_prec_t precision = mpfr_get_prec(left.get());
+    BigFloat x(precision);
+    BigFloat y(precision);
+    BigFloat offset(precision);
+    set_overlay_coordinate(x, point.x_text, point.x);
+    set_overlay_coordinate(y, point.y_text, point.y);
+    mpfr_sub(offset.get(), x.get(), left.get(), MPFR_RNDN);
+    mpfr_div(offset.get(), offset.get(), pixel_size.get(), MPFR_RNDN);
+    sx = mpfr_get_d(offset.get(), MPFR_RNDN);
+    mpfr_sub(offset.get(), top.get(), y.get(), MPFR_RNDN);
+    mpfr_div(offset.get(), offset.get(), pixel_size.get(), MPFR_RNDN);
+    sy = mpfr_get_d(offset.get(), MPFR_RNDN);
+    return std::isfinite(sx) && std::isfinite(sy);
+}
+
+bool point_visible(double sx, double sy, int width, int height) {
+    // Compare before rounding so a far-away point cannot overflow the
+    // integer conversion; lround(x) is in [0, n) exactly for this range.
+    return sx >= -0.5 && sy >= -0.5 &&
+           sx < static_cast<double>(width) - 0.5 &&
+           sy < static_cast<double>(height) - 0.5;
+}
+
+void draw_overlay_line(std::vector<unsigned char>& pixels, int width,
+                       int height, double x0, double y0, double x1, double y1,
+                       const Rgb& color) {
+    if (!clip_segment(x0, y0, x1, y1, 0.0, 0.0,
+                      static_cast<double>(width) - 1.0,
+                      static_cast<double>(height) - 1.0)) {
+        return;
+    }
+    const double dx = x1 - x0;
+    const double dy = y1 - y0;
+    const double length = std::hypot(dx, dy);
+    if (!(length > 0.0) || !std::isfinite(length)) {
+        return;
+    }
+    // Sample the segment at half-pixel intervals and splat a small
+    // anti-aliased brush; this keeps lines smooth at any angle.
+    const long long samples =
+        std::max<long long>(1, static_cast<long long>(std::ceil(length * 2.0)));
+    for (long long i = 0; i <= samples; ++i) {
+        const double t = static_cast<double>(i) /
+                         static_cast<double>(samples);
+        const double cx = x0 + dx * t;
+        const double cy = y0 + dy * t;
+        const int x_min = static_cast<int>(std::floor(cx - 1.5));
+        const int x_max = static_cast<int>(std::ceil(cx + 1.5));
+        const int y_min = static_cast<int>(std::floor(cy - 1.5));
+        const int y_max = static_cast<int>(std::ceil(cy + 1.5));
+        for (int y = y_min; y <= y_max; ++y) {
+            for (int x = x_min; x <= x_max; ++x) {
+                const double px = static_cast<double>(x) + 0.5 - cx;
+                const double py = static_cast<double>(y) + 0.5 - cy;
+                const double coverage =
+                    1.1 - std::sqrt(px * px + py * py);
+                if (coverage > 0.0) {
+                    blend_pixel(pixels, width, height, x, y, color,
+                                coverage);
+                }
+            }
+        }
+    }
+}
+
+void draw_overlay_square(std::vector<unsigned char>& pixels, int width,
+                         int height, double cx, double cy, int half_size,
+                         const Rgb& color) {
+    const int px = static_cast<int>(std::lround(cx));
+    const int py = static_cast<int>(std::lround(cy));
+    for (int y = py - half_size; y <= py + half_size; ++y) {
+        for (int x = px - half_size; x <= px + half_size; ++x) {
+            blend_pixel(pixels, width, height, x, y, color, 1.0);
+        }
+    }
+}
+
+void draw_overlay_circle(std::vector<unsigned char>& pixels, int width,
+                         int height, double cx, double cy, double radius,
+                         const Rgb& color) {
+    const int x_min = static_cast<int>(std::floor(cx - radius - 1.0));
+    const int x_max = static_cast<int>(std::ceil(cx + radius + 1.0));
+    const int y_min = static_cast<int>(std::floor(cy - radius - 1.0));
+    const int y_max = static_cast<int>(std::ceil(cy + radius + 1.0));
+    for (int y = y_min; y <= y_max; ++y) {
+        for (int x = x_min; x <= x_max; ++x) {
+            const double px = static_cast<double>(x) + 0.5 - cx;
+            const double py = static_cast<double>(y) + 0.5 - cy;
+            const double coverage =
+                radius + 0.5 - std::sqrt(px * px + py * py);
+            if (coverage > 0.0) {
+                blend_pixel(pixels, width, height, x, y, color, coverage);
+            }
+        }
+    }
+}
+
+void draw_overlay_cross(std::vector<unsigned char>& pixels, int width,
+                        int height, double cx, double cy, int half_size,
+                        const Rgb& color) {
+    for (int offset = 0; offset < 2; ++offset) {
+        const double shift = static_cast<double>(offset);
+        draw_overlay_line(pixels, width, height, cx - half_size + shift,
+                          cy - half_size, cx + half_size + shift,
+                          cy + half_size, color);
+        draw_overlay_line(pixels, width, height, cx - half_size + shift,
+                          cy + half_size, cx + half_size + shift,
+                          cy - half_size, color);
+    }
+}
+
+void draw_trajectory_overlay(std::vector<unsigned char>& pixels, int width,
+                             int height,
+                             const std::vector<Trajectory>& trajectories,
+                             bool draw_landing, const BigFloat& left,
+                             const BigFloat& top,
+                             const BigFloat& pixel_size) {
+    // The viewer highlights intermediate vertices only when the view is so
+    // zoomed in that fewer than five trajectory points are visible.
+    std::size_t visible_points = 0;
+    for (const Trajectory& trajectory : trajectories) {
+        for (const Point& point : trajectory.points) {
+            double sx = 0.0;
+            double sy = 0.0;
+            if (project_overlay_point(point, left, top, pixel_size, sx, sy) &&
+                point_visible(sx, sy, width, height)) {
+                ++visible_points;
+            }
+        }
+        if (draw_landing) {
+            for (const Point& point : trajectory.land_points) {
+                double sx = 0.0;
+                double sy = 0.0;
+                if (project_overlay_point(point, left, top, pixel_size, sx,
+                                          sy) &&
+                    point_visible(sx, sy, width, height)) {
+                    ++visible_points;
+                }
+            }
+        }
+    }
+
+    for (std::size_t i = 0; i < trajectories.size(); ++i) {
+        const Trajectory& trajectory = trajectories[i];
+        const Rgb color = trajectory_palette_color(i);
+        const std::vector<Point>& points = trajectory.points;
+        bool previous_valid = false;
+        double previous_x = 0.0;
+        double previous_y = 0.0;
+        for (const Point& point : points) {
+            double current_x = 0.0;
+            double current_y = 0.0;
+            const bool current_valid =
+                project_overlay_point(point, left, top, pixel_size,
+                                      current_x, current_y);
+            if (previous_valid && current_valid) {
+                draw_overlay_line(pixels, width, height, previous_x,
+                                  previous_y, current_x, current_y, color);
+            }
+            previous_valid = current_valid;
+            previous_x = current_x;
+            previous_y = current_y;
+        }
+    }
+
+    if (visible_points < 5) {
+        for (std::size_t i = 0; i < trajectories.size(); ++i) {
+            const Trajectory& trajectory = trajectories[i];
+            const Rgb color = trajectory_palette_color(i);
+            for (std::size_t j = 1;
+                 j + 1 < trajectory.points.size(); ++j) {
+                double sx = 0.0;
+                double sy = 0.0;
+                if (project_overlay_point(trajectory.points[j], left, top,
+                                          pixel_size, sx, sy) &&
+                    point_visible(sx, sy, width, height)) {
+                    draw_overlay_circle(pixels, width, height, sx, sy, 3.0,
+                                        color);
+                }
+            }
+        }
+    }
+
+    for (std::size_t i = 0; i < trajectories.size(); ++i) {
+        const Trajectory& trajectory = trajectories[i];
+        const std::vector<Point>& points = trajectory.points;
+        if (points.empty()) {
+            continue;
+        }
+        const Rgb color = trajectory_palette_color(i);
+        double sx = 0.0;
+        double sy = 0.0;
+        if (points.size() == 1) {
+            if (project_overlay_point(points.front(), left, top, pixel_size,
+                                      sx, sy) &&
+                point_visible(sx, sy, width, height)) {
+                draw_overlay_circle(pixels, width, height, sx, sy, 3.0,
+                                    color);
+            }
+            continue;
+        }
+        if (project_overlay_point(points.front(), left, top, pixel_size, sx,
+                                  sy) &&
+            point_visible(sx, sy, width, height)) {
+            draw_overlay_square(pixels, width, height, sx, sy, 2, color);
+        }
+        if (project_overlay_point(points.back(), left, top, pixel_size, sx,
+                                  sy) &&
+            point_visible(sx, sy, width, height)) {
+            draw_overlay_circle(pixels, width, height, sx, sy, 3.0, color);
+        }
+    }
+
+    if (!draw_landing) {
+        return;
+    }
+    for (std::size_t i = 0; i < trajectories.size(); ++i) {
+        const Trajectory& trajectory = trajectories[i];
+        if (trajectory.land_points.empty()) {
+            continue;
+        }
+        const Rgb color = trajectory_palette_color(i);
+        for (const Point& point : trajectory.land_points) {
+            double sx = 0.0;
+            double sy = 0.0;
+            if (project_overlay_point(point, left, top, pixel_size, sx, sy) &&
+                point_visible(sx, sy, width, height)) {
+                draw_overlay_cross(pixels, width, height, sx, sy, 6, color);
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Frame rendering
 
@@ -1197,6 +1569,8 @@ std::string frame_filename(long long index) {
 
 bool render_frame(const Options& options, mandelbrot::Precision precision,
                   const std::vector<Keyframe>& keys, double time,
+                  const std::vector<Trajectory>& trajectories,
+                  bool draw_landing,
                   const fs::path& path, FrameStats& stats,
                   std::string& error) {
     const mpfr_prec_t coordinate_precision = kCoordinatePrecisionBits;
@@ -1262,8 +1636,24 @@ bool render_frame(const Options& options, mandelbrot::Precision precision,
         error = "renderer returned an invalid image";
         return false;
     }
-    if (!write_png_gray(path, options.width, options.height, pixels, error)) {
-        return false;
+    if (trajectories.empty()) {
+        if (!write_png_gray(path, options.width, options.height, pixels,
+                            error)) {
+            return false;
+        }
+    } else {
+        std::vector<unsigned char> rgb(pixels.size() * 3);
+        for (std::size_t i = 0; i < pixels.size(); ++i) {
+            rgb[i * 3] = pixels[i];
+            rgb[i * 3 + 1] = pixels[i];
+            rgb[i * 3 + 2] = pixels[i];
+        }
+        draw_trajectory_overlay(rgb, options.width, options.height,
+                                trajectories, draw_landing, left, top,
+                                pixel_size);
+        if (!write_png_rgb(path, options.width, options.height, rgb, error)) {
+            return false;
+        }
     }
 
     stats.iterations = request.max_iterations;
@@ -1490,6 +1880,40 @@ int main(int argc, char** argv) {
 
         const std::vector<Keyframe> keys =
             load_keyframes(effective.keyframe_file, effective.pan_timing);
+        std::vector<Trajectory> trajectories;
+        if (!effective.trajectory_inputs.empty()) {
+            std::vector<fs::path> inputs;
+            inputs.reserve(effective.trajectory_inputs.size());
+            for (const std::string& input :
+                 effective.trajectory_inputs) {
+                inputs.emplace_back(input);
+            }
+            LoadReport report = load_inputs(inputs);
+            for (const std::string& warning : report.warnings) {
+                std::cerr << "mandel-ray-anim: warning: " << warning
+                          << '\n';
+            }
+            if (report.trajectories.empty()) {
+                throw std::runtime_error(
+                    "no valid trajectory CSV files loaded");
+            }
+            trajectories = std::move(report.trajectories);
+            if (!effective.quiet) {
+                std::size_t point_count = 0;
+                std::size_t landing_count = 0;
+                for (const Trajectory& trajectory : trajectories) {
+                    point_count += trajectory.points.size();
+                    landing_count += trajectory.land_points.size();
+                }
+                std::cout << "trajectories: " << trajectories.size()
+                          << ", points: " << point_count
+                          << ", landing points: " << landing_count
+                          << (effective.draw_landing
+                                  ? " (drawn)"
+                                  : " (not drawn)")
+                          << "\n";
+            }
+        }
         const double duration =
             effective.duration_set ? effective.duration : keys.back().time;
         const long long frames = compute_frame_count(effective, duration);
@@ -1620,6 +2044,7 @@ int main(int argc, char** argv) {
                 FrameStats stats;
                 std::string error;
                 if (!render_frame(effective, precision, keys, time,
+                                  trajectories, effective.draw_landing,
                                   frame_path, stats, error)) {
                     throw std::runtime_error(
                         "frame " + std::to_string(i + 1) + ": " + error);

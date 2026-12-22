@@ -526,7 +526,7 @@ M 集细节。状态栏右侧会显示本次计算使用的后端和精度，例
 
 ## M 集动图与视频生成（mandel-ray-anim）
 
-`mandel-ray-anim` 根据关键帧序列离线渲染 M 集动画。它复用轨迹查看器绘制 M 集所用的
+`mandel-ray-anim` 根据关键帧序列离线渲染 M 集动画，并可在每一帧上叠加外射线轨迹。它复用轨迹查看器绘制 M 集所用的
 `mandelbrot_render.h` / `mandelbrot_render.cpp`（逃逸时间迭代、随缩放自动增加的迭代
 上限、连续逃逸深度，以及可选的 CUDA 后端）：每一帧先写成 8 位灰度
 PNG 图片，全部渲染完成后再调用 `ffmpeg` 把 PNG 序列合成为 GIF 动图或 MP4 视频。
@@ -577,6 +577,32 @@ anim/zoom.mp4
 
 调试或快速检查时可以先用较小的尺寸、帧率和迭代上限，例如
 `--width 160 --height 90 --fps 12 --precision 256 --max-iter 5000`。
+
+### 叠加外射线轨迹
+
+`mandel-ray-anim` 也可以在关键帧文件之后附加轨迹 CSV 文件或目录（可多次给出），
+或使用可重复的 `--trajectory PATH` 指定：
+
+```sh
+./build/mandel-ray-anim --width 1280 --height 720 --fps 30 \
+    --format mp4 -o anim zoom.kf 1_2.csv output
+./build/mandel-ray-anim --format frames --trajectory output/1_3.csv \
+    -o anim zoom.kf
+```
+
+轨迹输入与轨迹查看器完全相同：目录只扫描直接子级中的 `*.csv` 文件（按路径排序，
+不递归），以 `_landpoin.csv` 或 `_landpoint.csv` 结尾的文件识别为落点文件；每个
+轨迹 CSV 自动尝试加载同目录的 `<同名>_landpoin.csv`（也接受 `_landpoint.csv`），
+直接传入落点文件时也会加载对应的轨迹 CSV。表头需含 `re`、`im` 两列，或备用
+`x`、`y` 列。找不到、无法读取或解析失败的文件会在标准错误输出警告并跳过；如果
+给了轨迹输入却没有任何有效数据，程序在渲染前报错退出。
+
+轨迹按查看器的调色板画在每一帧的 M 集图像上：起点用方块、终点用实心圆标出；
+当前视图内可见的轨迹点少于 5 个时，还会画出中间点的小圆。落点文件中的点用同色
+叉号 `x` 标出，默认开启；`--no-landing-points` 关闭落点标记，`--landing-points`
+重新开启。轨迹和落点坐标使用关键帧的 MPFR 视图变换投影，落点文件中的长小数优先
+按原始十进制文本参与投影，因此深度放大时标记仍与画面位置对齐。轨迹只影响重新
+渲染的帧；`--compose-only` 直接使用已有的 PNG 帧，不会重画轨迹。
 
 ### 时刻、帧数与插值
 
@@ -642,6 +668,8 @@ anim/zoom.mp4
 | `--pan-timing M` | 中心位置的时间参数化：`screen` 或 `time` | `screen` |
 | `--precision P` | `auto`、`float`、`double`、`256`、`512` 或 `1024` | `auto` |
 | `--max-iter N` | 迭代上限；`0` 表示自动 | `0` |
+| `--trajectory PATH` | 轨迹 CSV 或目录，可重复；关键帧后的额外位置参数等价 | |
+| `--landing-points` / `--no-landing-points` | 绘制 / 不绘制落点叉号 | 绘制 |
 | `--tone M` | 亮度映射：`equalize`（直方图均衡）或 `viewer` | `equalize` |
 | `--format F` | `mp4`、`gif`、`both` 或 `frames` | `mp4` |
 | `--crf N` / `--preset NAME` | MP4（libx264）的 CRF 与预设 | `18` / `medium` |

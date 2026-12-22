@@ -17,7 +17,7 @@ namespace mandelbrot {
 namespace {
 
 constexpr int kAutoMinIterations = 256;
-constexpr int kAutoMaxIterations = 4096;
+constexpr int kAutoMaxIterations = 8192;
 constexpr double kAutoIterationScale = 100.0;
 constexpr double kAutoIterationsPerZoom = 64.0;
 
