@@ -37,6 +37,10 @@ constexpr double kMaxScale = 1e300;
 constexpr double kZoomFactor = 1.2;
 constexpr double kInitialHalfExtent = 3.0;
 constexpr std::size_t kDetailPointLimit = 5;
+constexpr int kIterationStep = 256;
+constexpr int kIterationFastStep = 2048;
+constexpr int kMinIterations = 16;
+constexpr int kMaxIterations = 1000000;
 // The view itself is kept in MPFR so panning and tick generation keep
 // working far past double's absolute resolution.  This is wide enough for
 // the existing 1e-300 zoom limit even for coordinates of order one.
@@ -790,6 +794,49 @@ private:
         redraw();
     }
 
+    int automatic_iterations() const {
+        return mandelbrot::iterations_for_scale(
+            mpfr_get_d(view_.scale.get(), MPFR_RNDN));
+    }
+
+    int current_iterations() const {
+        const int automatic = automatic_iterations();
+        return std::clamp(automatic + iteration_offset_, kMinIterations,
+                          kMaxIterations);
+    }
+
+    void adjust_iterations(int delta) {
+        const int automatic = automatic_iterations();
+        const int before =
+            std::clamp(automatic + iteration_offset_, kMinIterations,
+                       kMaxIterations);
+        const int after = std::clamp(before + delta, kMinIterations,
+                                     kMaxIterations);
+        if (after == before) {
+            return;
+        }
+        iteration_offset_ = after - automatic;
+        mandelbrot_.valid = false;
+        if (show_mandelbrot_) {
+            recompute_mandelbrot();
+        }
+        update_hover(mouse_x_, mouse_y_);
+        redraw();
+    }
+
+    void reset_iterations() {
+        if (iteration_offset_ == 0) {
+            return;
+        }
+        iteration_offset_ = 0;
+        mandelbrot_.valid = false;
+        if (show_mandelbrot_) {
+            recompute_mandelbrot();
+        }
+        update_hover(mouse_x_, mouse_y_);
+        redraw();
+    }
+
     bool recompute_mandelbrot() {
         const Rect plot = plot_rect();
         WorldRect relative;
@@ -848,8 +895,7 @@ private:
             mpfr_get_d(column_step.get(), MPFR_RNDN);
         request.pixel_height =
             mpfr_get_d(row_step.get(), MPFR_RNDN);
-        request.max_iterations = mandelbrot::iterations_for_scale(
-            mpfr_get_d(view_.scale.get(), MPFR_RNDN));
+        request.max_iterations = current_iterations();
 
         if (mandelbrot::precision_is_arbitrary(precision_)) {
             const mpfr_prec_t precision =
@@ -1578,6 +1624,23 @@ private:
             cycle_precision((Fl::event_state() & FL_SHIFT) != 0 ? -1 : 1);
             return 1;
 
+        case '[':
+        case '{':
+        case ']':
+        case '}': {
+            const bool increase = key == ']' || key == '}';
+            const int step = (Fl::event_state() & FL_SHIFT) != 0
+                                 ? kIterationFastStep
+                                 : kIterationStep;
+            adjust_iterations(increase ? step : -step);
+            return 1;
+        }
+
+        case 'a':
+        case 'A':
+            reset_iterations();
+            return 1;
+
         case FL_F + 5:
             recompute_mandelbrot();
             update_hover(mouse_x_, mouse_y_);
@@ -1668,7 +1731,7 @@ private:
 
         fl_font(FL_HELVETICA, 11);
         fl_color(muted_text_color());
-        fl_draw("Drag: pan | Wheel: zoom | F: fit | C: origin | 1: shortest binary | 2-9: period | 0/R: period dialog | F5: recompute M-set | M: M-set | F1: help | Q: quit",
+        fl_draw("Drag: pan | Wheel: zoom | F: fit | C: origin | 1: shortest binary | 2-9: period | 0/R: period dialog | F5: recompute M-set | [ / ]: iterations | A: auto iterations | M: M-set | F1: help | Q: quit",
                 16, 43);
 
         char info[160];
@@ -2376,6 +2439,9 @@ private:
             {"0 / R", "enter an exact eventual period (1-32)"},
             {"M", "show / hide the Mandelbrot set"},
             {"P / Shift+P", "cycle M-set precision (forward / backward)"},
+            {"[ / ]", "decrease / increase the iteration limit"},
+            {"Shift+[ / ]", "adjust the iteration limit by 2048"},
+            {"A", "reset the iteration limit to automatic"},
             {"F5", "recompute the Mandelbrot-set image"},
             {"L", "show / hide the legend"},
             {"Q / Esc", "quit"},
@@ -2612,6 +2678,7 @@ private:
     double origin_offset_y_ = 0.0;
     mpfr_prec_t shift_precision_bits_ = 64;
     bool show_mandelbrot_ = true;
+    int iteration_offset_ = 0;
     mandelbrot::Precision precision_ = mandelbrot::Precision::Double;
     MandelbrotLayer mandelbrot_;
     std::vector<unsigned char> scaled_gray_;
@@ -2639,6 +2706,9 @@ void print_usage(std::ostream& output) {
         << "  P                     cycle M-set precision: float, double,\n"
         << "                        256, 512, 1024\n"
         << "  Shift+P               cycle M-set precision backwards\n"
+        << "  [ / ]                 decrease / increase the iteration limit\n"
+        << "  Shift+[ / ]           adjust the iteration limit by 2048\n"
+        << "  A                     reset the iteration limit to automatic\n"
         << "  F, Home, double-click fit all trajectories\n"
         << "  1                     infer from the shortest-binary angle in view\n"
         << "  2-9                   infer with that exact eventual period\n"
