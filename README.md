@@ -5,7 +5,8 @@
 版本 `mandel-ray`、MPFR 任意精度版本 `mandel-ray-mpfr`、无理数（代数数）角度版本
 `mandel-ray-irrational`、MPFR 任意精度落点计算工具
 `mandel-ray-landpoint`、组合角度工具 `mandel-ray-angles`、用 FLTK 编写的轨迹查看器
-`mandel-ray-view`，以及基于 GMP 的任意精度二进制小数/拼接工具 `binfrac`。
+`mandel-ray-view`、由关键帧序列生成 M 集 GIF 动图或 MP4 视频的命令行工具
+`mandel-ray-anim`，以及基于 GMP 的任意精度二进制小数/拼接工具 `binfrac`。
 
 ## 构建
 
@@ -16,21 +17,23 @@ cmake --build build
 
 `mandel-ray-angles` 需要 GMP 和 GMP 的 C++ 绑定（`gmp.h`、`gmpxx.h`、`libgmp`、
 `libgmpxx`）；`mandel-ray-mpfr`、`mandel-ray-irrational`、`mandel-ray-landpoint` 和
-`binfrac` 还需要 MPFR
+`mandel-ray-anim` 和 `binfrac` 还需要 MPFR
 （例如 Debian/Ubuntu 上的 `libmpfr-dev`、`libgmp-dev`）。CMake 找不到 `mpfr.h`、
 `gmp.h`、`gmpxx.h`、`libmpfr`、`libgmp` 或 `libgmpxx` 时会报错。
 
 `mandel-ray-view` 需要 FLTK 1.3 和 X11 开发文件（例如 Debian/Ubuntu 上的
 `libfltk1.3-dev libx11-dev libxext-dev libxft-dev libxinerama-dev libxcursor-dev
 libxrender-dev libxfixes-dev libfontconfig1-dev`）。CMake 找不到 FLTK 时会跳过查看器
-并继续构建两个射线工具；可以用 `-DFLTK_ROOT=<prefix>` 或 `FLTK_ROOT` 环境变量指定
-FLTK 前缀，也可以用 `-DMANDEL_RAY_BUILD_VIEWER=OFF` 显式关闭查看器。查看器同样链接
+并继续构建其他工具（包括不依赖 FLTK 的 `mandel-ray-anim`）；可以用
+`-DFLTK_ROOT=<prefix>` 或 `FLTK_ROOT` 环境变量指定 FLTK 前缀，也可以用
+`-DMANDEL_RAY_BUILD_VIEWER=OFF` 显式关闭查看器。查看器同样链接
 MPFR 和 GMP，因此也需要上文列出的 MPFR/GMP 开发文件。
 
-查看器在配置时还会自动寻找 `nvcc` 和 CUDA runtime：找到时编译 CUDA 逃逸算法后端，
-并在运行时检测到可用 NVIDIA 显卡后使用它；否则自动使用多线程 CPU 实现。可以用
-`-DMANDEL_RAY_ENABLE_CUDA=OFF` 禁用 CUDA 探测。CUDA 默认以兼容性优先的 PTX 方式编译，
-需要针对具体显卡优化时可传入 `-DCMAKE_CUDA_ARCHITECTURES=86`（把 `86` 换成目标架构）。
+查看器和 `mandel-ray-anim` 在配置时还会自动寻找 `nvcc` 和 CUDA runtime：找到时编译
+CUDA 逃逸算法后端，并在运行时检测到可用 NVIDIA 显卡后使用它；否则自动使用多线程 CPU
+实现。可以用 `-DMANDEL_RAY_ENABLE_CUDA=OFF` 禁用 CUDA 探测。CUDA 默认以兼容性优先的
+PTX 方式编译，需要针对具体显卡优化时可传入 `-DCMAKE_CUDA_ARCHITECTURES=86`
+（把 `86` 换成目标架构）。
 
 也可以直接编译：
 
@@ -41,6 +44,7 @@ g++ -std=c++17 -O2 -Wall -Wextra src/mandel_ray_irrational.cpp -o mandel-ray-irr
 g++ -std=c++17 -O2 -Wall -Wextra src/mandel_ray_landpoint.cpp -o mandel-ray-landpoint -lmpfr -lgmp
 g++ -std=c++17 -O2 -Wall -Wextra src/mandel_ray_angles.cpp -o mandel-ray-angles -lgmpxx -lgmp
 g++ -std=c++17 -O2 -Wall -Wextra src/binfrac.cpp -o binfrac -lgmpxx -lgmp
+g++ -std=c++17 -O2 -Wall -Wextra src/mandel_ray_anim.cpp src/mandelbrot_render.cpp -o mandel-ray-anim -lmpfr -lgmp -pthread
 ```
 
 ## 二进制小数与拼接工具（binfrac）
@@ -519,6 +523,142 @@ M 集细节。状态栏右侧会显示本次计算使用的后端和精度，例
 `--infer-factor` 会扩大搜索范围，但也会增加搜索时间。只有当视图边框上存在逃逸点且
 可见角度区间不超过半圈时才会进行反推；例如启动时的 `[-3, 3]` 全局视图会提示
 角度区间过宽，需要先放大到边界附近。
+
+## M 集动图与视频生成（mandel-ray-anim）
+
+`mandel-ray-anim` 根据关键帧序列离线渲染 M 集动画。它复用轨迹查看器绘制 M 集所用的
+`mandelbrot_render.h` / `mandelbrot_render.cpp`（逃逸时间迭代、随缩放自动增加的迭代
+上限、连续逃逸深度，以及可选的 CUDA 后端）：每一帧先写成 8 位灰度
+PNG 图片，全部渲染完成后再调用 `ffmpeg` 把 PNG 序列合成为 GIF 动图或 MP4 视频。
+合成 GIF/MP4 需要 `ffmpeg`（可用 `--ffmpeg` 指定路径或把它放在 `PATH` 中）；只生成
+图片（`--format frames`）不需要 ffmpeg。
+
+### 关键帧文件
+
+关键帧文件每行一个关键帧，格式为
+
+```text
+time center_re center_im zoom
+```
+
+- `time`：时刻，单位为秒；必须非负且严格递增。
+- `center_re`、`center_im`：视图中心的实部和虚部，十进制小数或科学计数法。
+- `zoom`：缩放系数（大于 0）。`zoom = 1` 时图像较短的一边覆盖复平面 `[-3, 3]`
+  （与查看器初始视图相同）；像素宽度为 `6 / (zoom * min(width, height))`，
+  中心坐标与图像的宽高比无关。
+- 空行以及 `#` 之后的内容会被忽略；也可以用逗号或分号代替空白分隔字段。
+- 中心坐标和缩放系数按 MPFR 1280 位精度解析和插值（与查看器保存视图的精度相同），
+  因此可以写几百位有效数字，不会先舍入到 `double`。
+
+例如 `zoom.kf`：
+
+```text
+# time  center_re                        center_im                        zoom
+0        -0.5                             0.0                              1
+3        -0.7436438870371587047521915061  0.1318259042053119704931320564   1e4
+6        -0.7436438870371587047521915061  0.1318259042053119704931320564   1e10
+```
+
+渲染：
+
+```sh
+./build/mandel-ray-anim --width 1280 --height 720 --fps 30 \
+    --interpolation spline --format mp4 -o anim zoom.kf
+```
+
+默认输出目录是 `mandel-ray-anim-output`，帧目录为 `输出目录/关键帧文件名_frames`，
+合成结果默认为 `输出目录/关键帧文件名.mp4`（或 `.gif`）。上例生成：
+
+```text
+anim/zoom_frames/frame_000001.png
+...
+anim/zoom.mp4
+```
+
+调试或快速检查时可以先用较小的尺寸、帧率和迭代上限，例如
+`--width 160 --height 90 --fps 12 --precision 256 --max-iter 5000`。
+
+### 时刻、帧数与插值
+
+- 动画时长默认等于最后一个关键帧的时刻，也可以由 `--duration` 指定；`--frames N`
+  则直接指定帧数。默认帧数为 `round(时长 * 帧率)`（至少 1 帧），第 `i` 帧
+  （从 0 开始）在时刻 `i / 帧率` 渲染，因此最后一帧的时刻小于时长。需要精确的帧数
+  或要在结尾多停留一段时间时，使用 `--frames` 或 `--duration`。
+- 在第一个关键帧之前和最后一个关键帧之后保持首/末关键帧的值。例如希望动画在最后
+  一个缩放位置停留，可以在更晚的时刻再写一个相同的关键帧。
+- `--interpolation linear`（也接受 `polyline`）是折线插值；`--interpolation spline`
+  是 C1 连续的三次 Hermite 样条，使用非均匀时刻网格上的 Catmull-Rom 切线。
+  实部、虚部和对数缩放系数 `log(zoom)` 分别插值；缩放系数始终在 log 空间插值，
+  所以折线缩放对应随时间指数增长的缩放，样条也不会产生非正的缩放系数。
+  样条可能轻微过冲；需要严格的分段单调缩放时可使用折线。
+- `--pan-timing screen`（默认）或 `time` 控制中心位置在关键帧之间的时间参数化。
+  `screen` 在每段内按 `∫ dt/zoom` 重新参数化中心位置的进度，使缩放快速变化时中心
+  在画面上的移动速度仍大致均匀；`time` 则直接按时刻线性或样条插值中心。两种模式在
+  所有关键帧时刻的中心位置和缩放完全相同，缩放插值也不受该选项影响。`screen` 的
+  进度参数由区间两端的对数缩放计算，因此与 `spline` 缩放的精确积分略有差别；对
+  折线缩放则是精确的。
+- 示例中的关键帧在 `--pan-timing time` 下会出现明显的画面跳变：在到达第 2 个关键帧
+  （`zoom = 1e4`）之前，中心仍在按时间线性移动，而此时每帧的平移距离已经超过一个
+  画面，并且中心穿过 M 集内部，于是会出现从全黑到大量细节的突变。默认的 `screen`
+  模式把这段平移放到较低缩放时完成，在接近边界时只做平滑缩放，从而避免该跳变。
+
+### 精度、迭代与输出
+
+- `--precision auto|float|double|256|512|1024` 选择 M 集逃逸计算的精度，默认 `auto`：
+  按动画中最深的缩放选择能分辨该缩放的较低档精度，从 `double` 开始，依次尝试
+  `256`、`512`、`1024`。256/512/1024 档在 CPU 上用 MPFR，在 CUDA 上使用
+  定点实现；`float`/`double` 超出自身精度后无法分辨更细的结构。若最深处连 1024 位
+  也不够，程序会在标准错误输出警告；1024 位后端能分辨的缩放约为 `1e-300` 量级。
+- 迭代上限默认使用与查看器相同的自动公式（由视图缩放得到，256 到 4096）。深缩放
+  时这个上限可能不足以显示细节，此时用 `--max-iter N` 指定更大的上限，例如：
+
+  ```sh
+  ./build/mandel-ray-anim --width 800 --height 450 --fps 24 \
+      --precision 256 --max-iter 100000 --format mp4 -o anim deep.kf
+  ```
+
+  如果一帧中有大量像素在迭代上限内没有逃逸，图像会偏黑；增加 `--max-iter` 通常
+  能显示更多边界细节。使用自动上限时，如果某一帧完全没有逃逸像素，程序会在标准
+  错误输出一次警告，提示检查 `--max-iter`。
+- 亮度映射默认使用 `--tone equalize`：M 集内部为黑色，逃逸像素按连续逃逸深度在
+  当前帧逃逸像素中的排名（分位数）映射到 `0..255`，即逐帧直方图均衡。这样即使在高倍
+  缩放下，逃逸深度的分布只占很窄的区间，也能用满整个灰度范围；映射只取决于整体分布而
+  不是单个最小/最大像素，因此亮度变化也不会被个别极端像素放大。`--tone viewer`
+  恢复查看器的逐帧最小/最大对数压缩映射（旧行为）；默认的 `equalize` 是动画专用映射。
+- 程序逐帧打印渲染用时、迭代上限和使用的后端（`CPU` 或 `CUDA`），`--quiet`
+  可以关闭这些信息。
+
+### 输出格式与选项
+
+| 选项 | 含义 | 默认值 |
+| --- | --- | --- |
+| `-o, --output DIR` | 输出目录 | `mandel-ray-anim-output` |
+| `--name NAME` | 帧目录和成品的基名 | 关键帧文件主名 |
+| `--width N` / `--height N` | 帧的像素尺寸 | `640` / `360` |
+| `--fps F` | 帧率 | `30` |
+| `--duration T` | 动画时长（秒） | 最后一个关键帧的时刻 |
+| `--frames N` | 直接指定帧数 | |
+| `--interpolation M` | `linear`（`polyline`）或 `spline` | `linear` |
+| `--pan-timing M` | 中心位置的时间参数化：`screen` 或 `time` | `screen` |
+| `--precision P` | `auto`、`float`、`double`、`256`、`512` 或 `1024` | `auto` |
+| `--max-iter N` | 迭代上限；`0` 表示自动 | `0` |
+| `--tone M` | 亮度映射：`equalize`（直方图均衡）或 `viewer` | `equalize` |
+| `--format F` | `mp4`、`gif`、`both` 或 `frames` | `mp4` |
+| `--crf N` / `--preset NAME` | MP4（libx264）的 CRF 与预设 | `18` / `medium` |
+| `--ffmpeg PATH` | ffmpeg 可执行文件 | `ffmpeg` |
+| `--compose-only` | 不重新渲染，使用帧目录中已有的 PNG 合成 | |
+| `--clean-frames` | 合成成功后删除帧目录 | |
+| `--quiet` | 不打印逐帧进度 | |
+| `-h, --help` | 显示完整帮助 | |
+
+- 帧文件从 `frame_000001.png` 开始编号。再次渲染会先删除帧目录中旧的
+  `frame_*.png`，避免残留帧被合成进成品。`--compose-only` 不删除已有帧，但要求
+  `1..N` 号帧全部存在（`N` 由当前的关键帧、`--duration`、`--frames` 和 `--fps`
+  决定，因此合成时应沿用渲染时的这些参数）。
+- `--format gif` 使用 ffmpeg 的 `palettegen` / `paletteuse` 滤镜生成无限循环的 GIF；
+  `--format mp4` 使用 libx264、`yuv420p` 和 `+faststart`。libx264 的 `yuv420p`
+  要求宽高都是偶数，否则程序在渲染前报错；这时可以改用 `--format gif` 或调整尺寸。
+- `--format both` 同时输出 GIF 和 MP4；`--format frames` 只生成 PNG 图片。
 
 ## 输出
 

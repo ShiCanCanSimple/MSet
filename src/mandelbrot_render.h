@@ -35,6 +35,11 @@ bool precision_is_arbitrary(Precision precision);
 Precision next_precision(Precision precision);
 Precision previous_precision(Precision precision);
 
+// Automatic escape-iteration limit for a view whose scale is `scale` pixels
+// per complex-plane unit.  This is the log-zoom formula used by the trajectory
+// viewer: it grows from 256 up to a cap of 4096 as the view is zoomed in.
+int iterations_for_scale(double scale);
+
 // A rectangular, equally spaced sample grid covering part of the complex plane.
 // (left, top) is the upper-left corner of the whole image; each pixel is
 // sampled at its center, so pixel (x, y) uses
@@ -90,6 +95,16 @@ EscapeField compute_escape_cpu(const RenderRequest& request);
 // always black.  If the visible field has no escaped pixels every pixel is
 // black; if all escaped pixels have the same depth they are white.
 std::vector<unsigned char> grayscale(const EscapeField& field);
+
+// Animation-friendly grayscale mapping based on the rank (percentile) of each
+// escaped pixel's continuous escape depth within the same frame.  Interior
+// pixels stay black and escaped pixels use the full 0..255 range, so deep zooms
+// keep a broad gradient instead of collapsing towards black when a few pixels
+// have exceptionally large escape depths.  The mapping is monotone in the
+// escape depth and uses the whole distribution rather than just its minimum
+// and maximum, which also avoids abrupt brightness changes caused by a single
+// extreme pixel entering or leaving the frame.
+std::vector<unsigned char> equalized_grayscale(const EscapeField& field);
 
 // Fixed-point input rectangle used by the CUDA arbitrary-precision kernels.
 //

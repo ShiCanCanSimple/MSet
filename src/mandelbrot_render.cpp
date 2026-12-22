@@ -16,6 +16,11 @@
 namespace mandelbrot {
 namespace {
 
+constexpr int kAutoMinIterations = 256;
+constexpr int kAutoMaxIterations = 4096;
+constexpr double kAutoIterationScale = 100.0;
+constexpr double kAutoIterationsPerZoom = 64.0;
+
 template <typename Real>
 float escape_value(Real c_re, Real c_im, int max_iterations) {
     Real z_re = static_cast<Real>(0.0);
@@ -402,6 +407,21 @@ bool export_fixed_point(mpfr_srcptr value, int bits, std::uint32_t* out) {
 
 } // namespace
 
+int iterations_for_scale(double scale) {
+    if (!(scale > 0.0) || !std::isfinite(scale)) {
+        return kAutoMinIterations;
+    }
+    const double zoom = std::max(1.0, scale / kAutoIterationScale);
+    const double iterations =
+        static_cast<double>(kAutoMinIterations) +
+        kAutoIterationsPerZoom * std::log2(zoom);
+    if (!std::isfinite(iterations)) {
+        return kAutoMaxIterations;
+    }
+    return std::clamp(static_cast<int>(std::lround(iterations)),
+                      kAutoMinIterations, kAutoMaxIterations);
+}
+
 const char* precision_name(Precision precision) {
     switch (precision) {
     case Precision::Float:
@@ -566,6 +586,62 @@ std::vector<unsigned char> grayscale(const EscapeField& field) {
         // whole exterior black.  The endpoints still span black to white.
         double normalized = (std::log(value) - log_minimum) / log_range;
         normalized = std::clamp(normalized, 0.0, 1.0);
+        pixels[i] = static_cast<unsigned char>(
+            std::lround(normalized * 255.0));
+    }
+    return pixels;
+}
+
+std::vector<unsigned char> equalized_grayscale(const EscapeField& field) {
+    std::vector<unsigned char> pixels(field.values.size(), 0);
+    if (field.values.empty()) {
+        return pixels;
+    }
+
+    std::vector<float> escaped;
+    escaped.reserve(static_cast<std::size_t>(field.escaped_pixels));
+    for (float value : field.values) {
+        if (value > 0.0f) {
+            escaped.push_back(value);
+        }
+    }
+    if (escaped.empty()) {
+        return pixels;
+    }
+    std::sort(escaped.begin(), escaped.end());
+
+    // A single distinct escape depth gives no distribution to equalize.
+    if (!(escaped.front() < escaped.back())) {
+        for (std::size_t i = 0; i < field.values.size(); ++i) {
+            if (field.values[i] > 0.0f) {
+                pixels[i] = 255;
+            }
+        }
+        return pixels;
+    }
+
+    const double last_rank =
+        static_cast<double>(escaped.size() - 1);
+    for (std::size_t i = 0; i < field.values.size(); ++i) {
+        const float value = field.values[i];
+        if (!(value > 0.0f)) {
+            pixels[i] = 0;
+            continue;
+        }
+        // Average the ranks of equal values so that duplicates map to the
+        // same gray level and the mapping stays monotone.
+        const auto range =
+            std::equal_range(escaped.begin(), escaped.end(), value);
+        const std::size_t first =
+            static_cast<std::size_t>(range.first - escaped.begin());
+        const std::size_t last =
+            static_cast<std::size_t>(range.second - escaped.begin());
+        const double rank =
+            (static_cast<double>(first) +
+             static_cast<double>(last) - 1.0) *
+            0.5;
+        const double normalized =
+            std::clamp(rank / last_rank, 0.0, 1.0);
         pixels[i] = static_cast<unsigned char>(
             std::lround(normalized * 255.0));
     }

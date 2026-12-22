@@ -97,9 +97,100 @@ else()
     target_compile_options(mandel-ray-angles PRIVATE -Wall -Wextra -O2)
 endif()
 
+find_package(Threads REQUIRED)
+
+add_executable(mandel-ray-anim
+    src/mandel_ray_anim.cpp
+    src/mandelbrot_render.cpp)
+target_compile_features(mandel-ray-anim PRIVATE cxx_std_17)
+target_include_directories(mandel-ray-anim PRIVATE
+    ${MPFR_INCLUDE_DIR}
+    ${GMP_INCLUDE_DIR})
+target_link_libraries(mandel-ray-anim PRIVATE
+    ${MPFR_LIBRARY}
+    ${GMP_LIBRARY}
+    Threads::Threads)
+
 option(MANDEL_RAY_BUILD_VIEWER "Build the FLTK trajectory viewer" ON)
 option(MANDEL_RAY_ENABLE_CUDA
-    "Build mandel-ray-view with CUDA acceleration when a toolkit is found" ON)
+    "Build M-set rendering targets with CUDA when a toolkit is found" ON)
+
+# CUDA is detected once and then used by both the trajectory viewer and the
+# animation tool, which share the same M-set renderer.
+set(MANDEL_RAY_RENDER_CUDA_ENABLED OFF)
+if(MANDEL_RAY_ENABLE_CUDA)
+    if(CMAKE_VERSION VERSION_LESS 3.17)
+        message(STATUS
+            "CUDA acceleration needs CMake 3.17 or newer; "
+            "building the M-set renderer with the CPU fallback.")
+    else()
+        find_program(MANDEL_RAY_NVCC_EXECUTABLE NAMES nvcc
+            HINTS "$ENV{CUDA_PATH}" "$ENV{CUDA_HOME}"
+                  "$ENV{CUDA_ROOT}" /usr/local/cuda /opt/cuda
+            PATH_SUFFIXES bin)
+        if(MANDEL_RAY_NVCC_EXECUTABLE AND
+           NOT CMAKE_CUDA_COMPILER)
+            set(CMAKE_CUDA_COMPILER
+                "${MANDEL_RAY_NVCC_EXECUTABLE}"
+                CACHE FILEPATH "CUDA compiler" FORCE)
+        endif()
+
+        include(CheckLanguage)
+        check_language(CUDA)
+        if(CMAKE_CUDA_COMPILER)
+            enable_language(CUDA)
+            if(NOT CUDAToolkit_ROOT AND
+               CMAKE_CUDA_COMPILER_TOOLKIT_ROOT)
+                set(CUDAToolkit_ROOT
+                    "${CMAKE_CUDA_COMPILER_TOOLKIT_ROOT}")
+            endif()
+            find_package(CUDAToolkit QUIET)
+            if(TARGET CUDA::cudart)
+                set(MANDEL_RAY_RENDER_CUDA_ENABLED ON)
+            endif()
+        endif()
+
+        if(MANDEL_RAY_RENDER_CUDA_ENABLED)
+            message(STATUS
+                "CUDA acceleration enabled for M-set rendering.")
+            if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+                if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.21)
+                    set(CMAKE_CUDA_ARCHITECTURES "52-virtual"
+                        CACHE STRING
+                        "CUDA architectures; PTX for broad device support")
+                else()
+                    set(CMAKE_CUDA_ARCHITECTURES "52"
+                        CACHE STRING "CUDA architectures")
+                endif()
+            endif()
+        else()
+            message(STATUS
+                "CUDA toolkit not found; building the M-set renderer with "
+                "the CPU fallback. Configure with "
+                "-DMANDEL_RAY_ENABLE_CUDA=OFF to silence this.")
+        endif()
+    endif()
+endif()
+
+if(MSVC)
+    target_compile_options(mandel-ray-anim PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:/W4>
+        $<$<COMPILE_LANGUAGE:CXX>:/O2>)
+else()
+    target_compile_options(mandel-ray-anim PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:-Wall>
+        $<$<COMPILE_LANGUAGE:CXX>:-Wextra>
+        $<$<COMPILE_LANGUAGE:CXX>:-O2>)
+endif()
+if(MANDEL_RAY_RENDER_CUDA_ENABLED)
+    target_sources(mandel-ray-anim PRIVATE src/mandelbrot_cuda.cu)
+    set_target_properties(mandel-ray-anim PROPERTIES
+        CUDA_STANDARD 17
+        CUDA_STANDARD_REQUIRED ON)
+    target_compile_definitions(mandel-ray-anim
+        PRIVATE MANDEL_RAY_WITH_CUDA=1)
+    target_link_libraries(mandel-ray-anim PRIVATE CUDA::cudart)
+endif()
 
 if(MANDEL_RAY_BUILD_VIEWER)
     set(FLTK_ROOT "" CACHE PATH "Prefix containing FLTK headers and libraries")
@@ -139,64 +230,8 @@ if(MANDEL_RAY_BUILD_VIEWER)
                 src/mandel_ray_view.cpp
                 src/mandel_ray_infer.cpp
                 src/mandelbrot_render.cpp)
-            set(VIEWER_CUDA_ENABLED OFF)
-
-            if(MANDEL_RAY_ENABLE_CUDA)
-                if(CMAKE_VERSION VERSION_LESS 3.17)
-                    message(STATUS
-                        "CUDA acceleration needs CMake 3.17 or newer; "
-                        "building mandel-ray-view without CUDA.")
-                else()
-                    find_program(MANDEL_RAY_NVCC_EXECUTABLE NAMES nvcc
-                        HINTS "$ENV{CUDA_PATH}" "$ENV{CUDA_HOME}"
-                              "$ENV{CUDA_ROOT}" /usr/local/cuda /opt/cuda
-                        PATH_SUFFIXES bin)
-                    if(MANDEL_RAY_NVCC_EXECUTABLE AND
-                       NOT CMAKE_CUDA_COMPILER)
-                        set(CMAKE_CUDA_COMPILER
-                            "${MANDEL_RAY_NVCC_EXECUTABLE}"
-                            CACHE FILEPATH "CUDA compiler" FORCE)
-                    endif()
-
-                    include(CheckLanguage)
-                    check_language(CUDA)
-                    if(CMAKE_CUDA_COMPILER)
-                        enable_language(CUDA)
-                        if(NOT CUDAToolkit_ROOT AND
-                           CMAKE_CUDA_COMPILER_TOOLKIT_ROOT)
-                            set(CUDAToolkit_ROOT
-                                "${CMAKE_CUDA_COMPILER_TOOLKIT_ROOT}")
-                        endif()
-                        find_package(CUDAToolkit QUIET)
-                        if(TARGET CUDA::cudart)
-                            set(VIEWER_CUDA_ENABLED ON)
-                        endif()
-                    endif()
-
-                    if(VIEWER_CUDA_ENABLED)
-                        message(STATUS
-                            "CUDA acceleration enabled for mandel-ray-view.")
-                    else()
-                        message(STATUS
-                            "CUDA toolkit not found; building mandel-ray-view "
-                            "with CPU fallback. Configure with "
-                            "-DMANDEL_RAY_ENABLE_CUDA=OFF to silence this.")
-                    endif()
-                endif()
-            endif()
-
-            if(VIEWER_CUDA_ENABLED)
+            if(MANDEL_RAY_RENDER_CUDA_ENABLED)
                 list(APPEND VIEWER_SOURCES src/mandelbrot_cuda.cu)
-                if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-                    if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.21)
-                        set(CMAKE_CUDA_ARCHITECTURES "52-virtual"
-                            CACHE STRING
-                            "CUDA architectures; PTX for broad device support")
-                    else()
-                        set(CMAKE_CUDA_ARCHITECTURES "52"
-                            CACHE STRING "CUDA architectures")
-                    endif()
-                endif()
             endif()
 
             add_executable(mandel-ray-view ${VIEWER_SOURCES})
@@ -210,7 +245,7 @@ if(MANDEL_RAY_BUILD_VIEWER)
                 ${VIEWER_EXTRA_LIBRARIES}
                 ${MPFR_LIBRARY}
                 ${GMP_LIBRARY})
-            if(VIEWER_CUDA_ENABLED)
+            if(MANDEL_RAY_RENDER_CUDA_ENABLED)
                 set_target_properties(mandel-ray-view PROPERTIES
                     CUDA_STANDARD 17
                     CUDA_STANDARD_REQUIRED ON)

@@ -34,10 +34,6 @@ constexpr double kMaxScale = 1e300;
 constexpr double kZoomFactor = 1.2;
 constexpr double kInitialHalfExtent = 3.0;
 constexpr std::size_t kDetailPointLimit = 5;
-constexpr int kMandelbrotMinIterations = 256;
-constexpr int kMandelbrotMaxIterations = 4096;
-constexpr double kMandelbrotIterationScale = 100.0;
-constexpr double kMandelbrotIterationsPerZoom = 64.0;
 // The view itself is kept in MPFR so panning and tick generation keep
 // working far past double's absolute resolution.  This is wide enough for
 // the existing 1e-300 zoom limit even for coordinates of order one.
@@ -821,21 +817,6 @@ Ticks make_ticks(const BigFloat& minimum, const BigFloat& maximum,
     return ticks;
 }
 
-int mandelbrot_iterations_for_scale(double scale) {
-    if (!(scale > 0.0) || !std::isfinite(scale)) {
-        return kMandelbrotMinIterations;
-    }
-    const double zoom = std::max(1.0, scale / kMandelbrotIterationScale);
-    const double iterations =
-        static_cast<double>(kMandelbrotMinIterations) +
-        kMandelbrotIterationsPerZoom * std::log2(zoom);
-    if (!std::isfinite(iterations)) {
-        return kMandelbrotMaxIterations;
-    }
-    return std::clamp(static_cast<int>(std::lround(iterations)),
-                      kMandelbrotMinIterations, kMandelbrotMaxIterations);
-}
-
 void format_tick_label(const BigFloat& value, const BigFloat& center,
                        const BigFloat& step, char* buffer,
                        std::size_t size) {
@@ -1307,7 +1288,7 @@ private:
             mpfr_get_d(column_step.get(), MPFR_RNDN);
         request.pixel_height =
             mpfr_get_d(row_step.get(), MPFR_RNDN);
-        request.max_iterations = mandelbrot_iterations_for_scale(
+        request.max_iterations = mandelbrot::iterations_for_scale(
             mpfr_get_d(view_.scale.get(), MPFR_RNDN));
 
         if (mandelbrot::precision_is_arbitrary(precision_)) {
